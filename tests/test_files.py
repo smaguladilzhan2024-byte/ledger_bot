@@ -114,6 +114,9 @@ def _make_old_db(path):
         con.execute(f"ALTER TABLE {t} DROP COLUMN pages_per_sheet")
         con.execute(f"ALTER TABLE {t} DROP COLUMN odd_page_price_minor")
     con.execute("DROP TABLE attachments")
+    con.execute("DROP TABLE helpers")          # таблицы помощников появились позже
+    con.execute("DROP TABLE helper_invites")
+    con.execute("ALTER TABLE orders DROP COLUMN last_reminded_on")
     con.commit()
     con.close()
 
@@ -146,6 +149,16 @@ def test_old_backup_can_be_restored(tmp_path):
     with session_scope() as s:
         assert s.query(Order).count() == 1
         assert {x.name: x for x in catalog.list_services(s)}["Двухсторонняя печать"].pages_per_sheet == 2
+        from ledger_bot.services import team
+        assert team.list_helpers(s) == []          # новые таблицы созданы после восстановления
+        team.accept_invite(s, team.create_invite(s), 222, "Ерлан")
+    with session_scope() as s:
+        assert [h.name for h in team.list_helpers(s)] == ["Ерлан"]
+
+
+def test_backup_check_requires_only_core_tables():
+    from ledger_bot.db.models import Base
+    assert backup.CORE_TABLES <= set(Base.metadata.tables)   # опечатка в названии таблицы сломала бы проверку
 
 
 # ---------- файлы и чеки: сервис ----------

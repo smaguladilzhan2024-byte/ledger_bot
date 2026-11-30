@@ -1,7 +1,6 @@
 import sqlite3
 from pathlib import Path
 
-from ..db.models import Base
 from ..db.session import dispose_engine
 from ..errors import ServiceError
 from ..timeutil import now
@@ -27,8 +26,10 @@ def create_backup(db_path: str, backup_dir: Path, keep: int = 30) -> Path:
     return dest
 
 
-# таблицы, добавленные позже: в старых копиях их нет, при восстановлении они создаются заново
-OPTIONAL_TABLES = {"attachments"}
+# Основные таблицы: они есть в любой копии этого бота. Таблицы, добавленные позже (файлы, помощники и т.д.),
+# в старых копиях отсутствуют — после восстановления они создаются сами (init_db), поэтому их не требуем.
+CORE_TABLES = {"categories", "services", "service_variants", "clients", "orders", "order_items",
+               "payments", "payment_allocations", "adjustments", "transactions"}
 
 
 def validate_db_file(path: Path) -> None:
@@ -42,7 +43,7 @@ def validate_db_file(path: Path) -> None:
             con.close()
     except sqlite3.DatabaseError:
         raise ServiceError("Это не файл базы SQLite.")
-    missing = set(Base.metadata.tables) - OPTIONAL_TABLES - tables
+    missing = CORE_TABLES - tables
     if missing:
         raise ServiceError("Файл не похож на копию этого бота (нет таблиц: "
                            + ", ".join(sorted(missing)) + ").")
