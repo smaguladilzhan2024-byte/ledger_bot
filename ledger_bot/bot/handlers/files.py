@@ -70,29 +70,31 @@ async def fetch_bytes(bot, file_id: str, size: int | None):
     return buf.getvalue()
 
 
-async def _count(message: Message, f: dict) -> int | None:
+async def _count(message: Message, f: dict) -> tuple[int | None, bool]:
+    """(страниц или None, точно ли)."""
     if pagecount.is_image(f.get("file_name"), f["media"]):
-        return 1
+        return 1, True
     if not pagecount.needs_download(f.get("file_name"), f["media"]):
-        return None
+        return None, True
     data = await fetch_bytes(message.bot, f["file_id"], f.get("size"))
     if data is None:
-        return None
+        return None, True
     try:  # разбор в отдельном потоке и с лимитом времени, чтобы бот не «замирал»
         return await asyncio.wait_for(
-            asyncio.to_thread(pagecount.count_pages, data, f.get("file_name"), f["media"]), 20)
+            asyncio.to_thread(pagecount.count_pages_ex, data, f.get("file_name"), f["media"]), 20)
     except Exception:
-        return None
+        return None, True
 
 
 def _total_pages(data: dict) -> int | None:
-    """Всего страниц: введённое вручную число или сумма по всем файлам (если известны все)."""
-    if data.get("manual"):
-        return data["manual"]
+    """Всего страниц. Введённое вручную число — это страницы непосчитанных файлов
+    (или всё число целиком, если посчитаны все файлы)."""
     files = data.get("files") or []
-    if files and all(x.get("pages") for x in files):
-        return sum(x["pages"] for x in files)
-    return None
+    known = sum(x["pages"] for x in files if x.get("pages"))
+    unknown = any(not x.get("pages") for x in files)
+    if data.get("manual"):
+        return known + data["manual"] if unknown else data["manual"]
+    return known if files and not unknown else None
 
 
 def print_options(s) -> list:
@@ -112,44 +114,85 @@ def _breakdown(lines) -> str:
     return " + ".join(parts)
 
 
+def _pages_label(f: dict) -> str:
+    if not f.get("pages"):
+        return "не посчитал"
+    return f"{'≈' if f.get('approx') else ''}{f['pages']} стр."
+
+
 async def _offer(message: Message, state: FSMContext):
     data = await state.get_data()
-    files, total = data["files"], _total_pages(data)
+    files, total, manual = data["files"], _total_pages(data), data.get("manual")
     names = ", ".join(_label(x) for x in files[:3]) + (f" и ещё {len(files) - 3}" if len(files) > 3 else "")
+    unknown = [x for x in files if not x.get("pages")]
+    approx = not manual and any(x.get("approx") for x in files)
+    listing = ""
+    if len(files) > 1:
+        listing = "\n".join(f"• {_label(x)} — {_pages_label(x)}" for x in files) + "\n"
     rows, text = [], ""
     if total:
-        text = f"{'Файлы' if len(files) > 1 else 'Файл'} «{names}»: {total} стр.\n"
+        text = (f"{'Файлы' if len(files) > 1 else 'Файл'} «{names}»: {'≈' if approx else ''}{total} стр.\n"
+                + listing)
         with session_scope() as s:
             for sv in print_options(s):
                 lines = order_svc.build_lines(s, [{"sid": sv.id, "vid": None, "qty": total * 1000}])
                 price = sum(l.total_minor for l in lines)
                 text += f"\n{sv.name}: {fmt_money(price)} ({_breakdown(lines)})"
                 rows.append([(f"{sv.name} — {fmt_money(price)}", f"fl:q:{sv.id}")])
+        if approx:
+            text += ("\n\n≈ — примерно: в файле нет точного числа страниц (сохранён не в Word). "
+                     "Если знаете точное — напишите общее число страниц сообщением.")
         text += "\n\nВыберите, как печатать, и я оформлю заказ."
     else:
-        unknown = ", ".join(_label(x) for x in files if not x.get("pages")) or names
-        text = (f"Не смог посчитать страницы: «{unknown}». Напишите число страниц сообщением, "
+        bad = ", ".join(_label(x) for x in unknown) or names
+        if len(files) == 1:
+            what = "число страниц"
+        elif len(unknown) < len(files):
+            what = "сколько страниц в них (остальные я посчитал)"
+        else:
+            what = "сколько в них страниц всего"
+        text = (listing + f"Не смог посчитать страницы: «{bad}». Напишите {what} сообщением, "
                 "и я сразу посчитаю цену. Или выберите, куда сохранить файл.")
+    if len(files) > 1:
+        text += f"\nВсе файлы ({len(files)} шт.) пойдут в один заказ."
     rows += [[("Новый заказ (услугу выберу сам)", "fl:new")],
              [("К существующему заказу", "fl:lo")], [("Это чек об оплате", "fl:lp")], CANCEL]
     await message.answer(text, reply_markup=ikb(rows))
 
 
-@router.message(StateFilter(None), ANY_FILE)
+# Файлы, присланные подряд или альбомом, собираются в одну пачку: бот ждёт BATCH_WAIT секунд
+# после последнего файла и отвечает одним сообщением на все. Страницы считаются сразу и параллельно.
+BATCH_WAIT = 1.5
+_batches: dict[int, dict] = {}
+
+
+@router.message(StateFilter(None, FileFlow.choose), ANY_FILE)
 async def stray_file(message: Message, state: FSMContext):
     f = extract(message)
-    f["pages"] = await _count(message, f)
-    await state.set_state(FileFlow.choose)
-    await state.update_data(files=[f], manual=None)
-    await _offer(message, state)
-
-
-@router.message(FileFlow.choose, ANY_FILE)
-async def more_stray(message: Message, state: FSMContext):
+    key = message.chat.id
+    batch = _batches.setdefault(key, {"items": [], "gen": 0})
+    batch["items"].append((message.message_id, f, asyncio.create_task(_count(message, f))))
+    batch["gen"] += 1
+    gen = batch["gen"]
+    if BATCH_WAIT:
+        await asyncio.sleep(BATCH_WAIT)
+    if _batches.get(key) is not batch or batch["gen"] != gen:
+        return  # пришёл ещё файл — ответит обработчик последнего
+    del _batches[key]
+    new = []
+    for _, x, task in sorted(batch["items"], key=lambda it: it[0]):  # в порядке отправки
+        x["pages"], exact = await task
+        x["approx"] = not exact
+        new.append(x)
     data = await state.get_data()
-    f = extract(message)
-    f["pages"] = await _count(message, f)
-    await state.update_data(files=data["files"] + [f])
+    files = list(data.get("files") or []) if await state.get_state() == FileFlow.choose.state else []
+    seen = {x["unique_id"] for x in files}
+    for x in new:
+        if x["unique_id"] not in seen:  # один и тот же файл дважды не добавляем
+            seen.add(x["unique_id"])
+            files.append(x)
+    await state.set_state(FileFlow.choose)
+    await state.update_data(files=files, manual=None)  # с новыми файлами прежнее ручное число неверно
     await _offer(message, state)
 
 

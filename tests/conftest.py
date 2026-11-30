@@ -17,3 +17,11 @@ def svc(s, name):
     from sqlalchemy import select
     from ledger_bot.db.models import Service
     return s.scalar(select(Service).where(Service.name == name))
+
+
+@pytest.fixture(autouse=True)
+def no_file_batch_wait(monkeypatch):
+    """В тестах файлы приходят по одному — не ждём пачку (кроме тестов, где это проверяется)."""
+    from ledger_bot.bot.handlers import files
+    monkeypatch.setattr(files, "BATCH_WAIT", 0)
+    files._batches.clear()

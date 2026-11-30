@@ -38,11 +38,51 @@ def test_pdf_pages_exact():
 
 def test_docx_and_odt_use_page_count_saved_by_the_editor():
     docx = make_zip("docProps/app.xml", "<Properties><Pages>7</Pages><Words>100</Words></Properties>")
-    assert pagecount.count_pages(docx, "work.docx", "document") == 7
+    assert pagecount.count_pages_ex(docx, "work.docx", "document") == (7, True)
     no_pages = make_zip("docProps/app.xml", "<Properties><Words>100</Words></Properties>")
-    assert pagecount.count_pages(no_pages, "work.docx", "document") is None
+    assert pagecount.count_pages(no_pages, "work.docx", "document") is None   # и текста нет — не оценить
     odt = make_zip("meta.xml", '<office:meta><meta:document-statistic meta:page-count="5"/></office:meta>')
     assert pagecount.count_pages(odt, "work.odt", "document") == 5
+
+
+W_NS = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
+
+
+def make_docx(body: str, app: str | None = None) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        zf.writestr("word/document.xml", f"<w:document {W_NS}><w:body>{body}"
+                    '<w:sectPr><w:pgSz w:w="11906" w:h="16838"/>'
+                    '<w:pgMar w:top="1134" w:right="850" w:bottom="1134" w:left="1701"/></w:sectPr>'
+                    "</w:body></w:document>")
+        if app is not None:
+            zf.writestr("docProps/app.xml", app)
+    return buf.getvalue()
+
+
+def para(text: str, size_pt: int = 14, extra: str = "") -> str:
+    return (f'<w:p><w:pPr>{extra}<w:spacing w:line="360" w:lineRule="auto"/></w:pPr>'
+            f'<w:r><w:rPr><w:sz w:val="{size_pt * 2}"/></w:rPr><w:t>{text}</w:t></w:r></w:p>')
+
+
+def test_docx_without_saved_pages_is_estimated_from_text():
+    # ~30 строк по 14 пт с интервалом 1,5 на странице A4: 90 абзацев по строке ≈ 3 страницы
+    docx = make_docx("".join(para("Строка текста") for _ in range(90)))
+    n, exact = pagecount.count_pages_ex(docx, "google.docx", "document")
+    assert not exact and 3 <= n <= 4
+    # явные разрывы страниц; pageBreakBefore w:val="0" — это «без разрыва»
+    docx = make_docx(para("Титул") + para("Глава", extra='<w:pageBreakBefore/>')
+                     + para("Текст", extra='<w:pageBreakBefore w:val="0"/>')
+                     + '<w:p><w:r><w:br w:type="page"/></w:r></w:p>' + para("Конец"))
+    assert pagecount.count_pages_ex(docx, "a.docx", "document") == (3, False)
+
+
+def test_docx_saved_one_page_is_not_trusted_when_text_is_longer():
+    long_doc = "".join(para("x" * 300) for _ in range(60))
+    one = "<Properties><Pages>1</Pages></Properties>"
+    n, exact = pagecount.count_pages_ex(make_docx(long_doc, one), "mac.docx", "document")
+    assert n > 1 and not exact
+    assert pagecount.count_pages_ex(make_docx(para("Справка"), one), "s.docx", "document") == (1, True)
 
 
 def test_images_count_as_one_and_unsupported_or_broken_files_are_none():
@@ -112,6 +152,39 @@ def test_two_files_add_up_and_manual_number_overrides(db, pdf_downloads):
         return first, both, manual
     first, both, manual = run(scenario())
     assert ": 10 стр." in first and "«a.pdf, b.pdf»: 15 стр." in both and ": 20 стр." in manual
+
+
+def test_several_files_at_once_go_to_one_offer_and_one_order(db, pdf_downloads, monkeypatch):
+    """5 файлов разом (альбомом): один ответ с суммой страниц, все файлы — в один заказ одного клиента."""
+    pdf_downloads += [make_pdf(3), make_pdf(4), make_pdf(5), make_pdf(6)]
+    monkeypatch.setattr(files, "BATCH_WAIT", 0.2)
+    with session_scope() as s:
+        cid = client_svc.create_client(s, "Азамат").id
+        single = svc(s, "Односторонняя печать").id
+
+    async def scenario():
+        import asyncio
+        h = Harness()
+        await asyncio.gather(*(h.send_file(n) for n in ("1.pdf", "2.pdf", "3.pdf", "4.pdf", "slides.pptx")))
+        offers = [c.text for c in h.session.calls if "Не смог посчитать" in (getattr(c, "text", "") or "")]
+        await h.say("2")                       # страницы непосчитанного pptx
+        priced = h.last_text()
+        await h.tap(f"fl:q:{single}")
+        await h.tap(f"oc:{cid}")
+        await h.tap("od:ok")
+        return offers, priced
+    offers, priced = run(scenario())
+    assert len(offers) == 1                    # одно сообщение на всю пачку
+    names = [line.split(" — ")[0] for line in offers[0].splitlines() if line.startswith("• ")]
+    assert names == ["• 1.pdf", "• 2.pdf", "• 3.pdf", "• 4.pdf", "• slides.pptx"]   # в порядке отправки
+    assert "• slides.pptx — не посчитал" in offers[0]
+    assert "Все файлы (5 шт.) пойдут в один заказ" in offers[0]
+    assert ": 20 стр." in priced               # 3+4+5+6 посчитано + 2 вручную
+    with session_scope() as s:
+        orders_ = s.scalars(select(Order)).all()
+        atts = s.scalars(select(Attachment)).all()
+        assert len(orders_) == 1 and orders_[0].client_id == cid
+        assert len(atts) == 5 and all(a.order_id == orders_[0].id for a in atts)
 
 
 def test_unknown_format_asks_for_pages_then_prices(db):
