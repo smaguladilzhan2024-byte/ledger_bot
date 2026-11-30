@@ -3,7 +3,7 @@ import uuid
 from aiogram import F, Router
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from sqlalchemy import select
 
 from ...db.models import Order
@@ -151,7 +151,12 @@ async def client_card(cb: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.regexp(r"^cl:m:\d+$"))
 async def client_message(cb: CallbackQuery, state: FSMContext):
-    """Готовое сообщение клиенту «сколько ты ещё должен»: нажмите на текст, он скопируется."""
+    """Готовое сообщение клиенту со всеми долгами, по-русски и по-казахски.
+
+    Каждый текст приходит отдельным сообщением в блоке кода: в Telegram на компьютере у блока есть
+    кнопка «Копировать», на телефоне достаточно нажать на текст. Короткий текст дополнительно
+    копируется кнопкой под сообщением.
+    """
     cid = int(cb.data.split(":")[2])
     with session_scope() as s:
         entry = reminders.client_entry(s, cid, today())
@@ -159,11 +164,22 @@ async def client_message(cb: CallbackQuery, state: FSMContext):
     if not entry:
         await cb.message.answer("У этого клиента сейчас нет долга.")
         return
-    await cb.message.answer("Сообщение клиенту. Нажмите на текст, чтобы скопировать, и отправьте ему.\n\n"
-                            "По-русски:\n"
-                            f"<code>{reminders.esc(reminders.client_text(entry))}</code>\n\n"
-                            "Қазақша:\n"
-                            f"<code>{reminders.esc(reminders.client_text_kz(entry))}</code>", parse_mode="HTML")
+    await cb.message.answer(
+        f"Сообщение клиенту: все неоплаченные заказы ({len(entry['orders'])}), "
+        f"долг {fmt_money(entry['debt'])}.\n"
+        "На компьютере: нажмите «Копировать» в углу блока (или выделите текст → Ctrl+C). "
+        "На телефоне: нажмите на текст. Потом вставьте клиенту.")
+    for title, text, btn in (("По-русски:", reminders.client_text(entry), "Скопировать по-русски"),
+                             ("Қазақша:", reminders.client_text_kz(entry), "Қазақша көшіру")):
+        parts = reminders.split_for_telegram(text)
+        for i, part in enumerate(parts):
+            head = title if len(parts) == 1 else f"{title} (часть {i + 1} из {len(parts)})"
+            kb = None
+            if len(part) <= reminders.COPY_BUTTON_MAX:
+                kb = InlineKeyboardMarkup(inline_keyboard=[[
+                    InlineKeyboardButton(text=btn, copy_text=CopyTextButton(text=part))]])
+            await cb.message.answer(f"{head}\n<pre>{reminders.esc(part)}</pre>", parse_mode="HTML",
+                                    reply_markup=kb)
 
 
 @router.callback_query(F.data.startswith("cl:h:"))

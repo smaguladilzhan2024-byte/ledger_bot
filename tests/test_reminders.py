@@ -139,14 +139,43 @@ def test_client_card_has_message_button_only_with_debt_and_text_is_copyable(db):
         await h.tap(f"cl:m:{free}")
         none_text = h.last_text()
         await h.tap(f"cl:m:{cid}")
-        msg = [c for c in h.session.calls if getattr(c, "parse_mode", None) == "HTML"][-1]
-        return no_btn, none_text, msg.text
-    no_btn, none_text, text = run(scenario())
+        msgs = [c for c in h.session.calls if getattr(c, "parse_mode", None) == "HTML"][-2:]
+        return no_btn, none_text, msgs
+    no_btn, none_text, msgs = run(scenario())
+    text = "\n".join(m.text for m in msgs)
     assert no_btn == [] and "нет долга" in none_text
-    assert text.count("<code>") == 2 and text.count("</code>") == 2                         # русский и казахский блоки
+    assert all(m.text.count("<pre>") == 1 for m in msgs)       # русский и казахский — отдельными блоками
+    assert msgs[0].text.startswith("По-русски:") and msgs[1].text.startswith("Қазақша:")
+    copy = [b.copy_text.text for m in msgs if m.reply_markup for row in m.reply_markup.inline_keyboard for b in row]
+    assert copy and copy[0].startswith("Азамат, привет!")      # короткий текст — ещё и кнопкой «Скопировать»
     assert "Азамат, привет! Напомню про оплату:" in text and "Всего 525 ₸. Скинь, когда сможешь." in text   # 350 + 175
     assert "Азамат, сәлем!" in text and "бір бет 10*35 тг = 350 тг" in text and "Жалпы қалғаны: 525 тг" in text
     assert "a&lt;b&gt;.pdf" in text and "a<b>" not in text                                    # экранирование
+
+
+def test_client_message_has_all_orders_not_only_five(db):
+    with session_scope() as s:
+        for i in range(11):
+            o, cid = _order(s, "Азамат", 2 + i, key=f"k{i}")
+
+    async def scenario():
+        h = Harness()
+        await h.tap(f"cl:m:{cid}")
+        return [c.text for c in h.session.calls if getattr(c, "parse_mode", None) == "HTML"]
+    texts = run(scenario())
+    joined = "\n".join(texts)
+    assert "тағы" not in joined and "и ещё заказов" not in joined
+    assert joined.count("бір бет 10*35 тг = 350 тг") == 11 and "Жалпы қалғаны: 3 850 тг" in joined
+    assert all(len(t) <= 4096 for t in texts)
+
+
+def test_split_for_telegram_keeps_every_line():
+    text = "\n".join(f"строка {i} " + "x" * 50 for i in range(200))
+    parts = reminders.split_for_telegram(text, 1000)
+    assert all(len(p) <= 1000 for p in parts) and "\n".join(parts) == text
+    long_line = "; ".join(f"заказ {i} — 100 ₸" for i in range(300))
+    parts = reminders.split_for_telegram(long_line, 500)
+    assert all(len(p) <= 500 for p in parts) and all(f"заказ {i} —" in " ".join(parts) for i in range(300))
 
 
 def test_digest_html_wraps_client_text_and_escapes_names(db):

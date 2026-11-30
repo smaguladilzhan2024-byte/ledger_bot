@@ -55,12 +55,15 @@ def due(s: Session, today: date, days: int, force: bool = False) -> list[dict]:
     return entries
 
 
-def client_text(e: dict) -> str:
-    """Готовое сообщение клиенту: сколько и за что он должен."""
+def client_text(e: dict, limit: int | None = None) -> str:
+    """Готовое сообщение клиенту: сколько и за что он должен. limit=None — все заказы."""
     parts = []
-    for o in e["orders"][:MAX_ORDERS_PER_CLIENT]:
+    for o in e["orders"][:limit]:
         what = f"заказ от {o['day']:%d.%m}" + (f" ({', '.join(o['files'])})" if o["files"] else "")
         parts.append(f"{what} — {fmt_money(o['debt'])}")
+    hidden = len(e["orders"]) - len(parts)
+    if hidden > 0:
+        parts.append(f"и ещё заказов: {hidden}")
     return (f"{e['name']}, привет! Напомню про оплату: " + "; ".join(parts)
             + (f". Всего {fmt_money(e['debt'])}." if len(parts) > 1 else ".") + " Скинь, когда сможешь.")
 
@@ -98,10 +101,10 @@ def _qty(milli: int) -> str:
     return str(milli // 1000) if milli % 1000 == 0 else f"{milli / 1000:g}".replace(".", ",")
 
 
-def client_text_kz(e: dict) -> str:
-    """Сообщение клиенту по-казахски со строками вида «бір бет 10*35 тг = 350 тг»."""
+def client_text_kz(e: dict, limit: int | None = None) -> str:
+    """Сообщение клиенту по-казахски со строками вида «бір бет 10*35 тг = 350 тг». limit=None — все заказы."""
     lines = [f"{e['name']}, сәлем! Төлем туралы еске салып қояйын."]
-    for o in e["orders"][:MAX_ORDERS_PER_CLIENT]:
+    for o in e["orders"][:limit]:
         files = f" ({', '.join(o['files'])})" if o["files"] else ""
         lines.append(f"{o['day']:%d.%m}{files}:")
         for name, qty, price, total in o["items"]:
@@ -109,12 +112,38 @@ def client_text_kz(e: dict) -> str:
         paid = o["total"] - o["debt"]
         if paid > 0:
             lines.append(f"Төленді: {_tg(paid)}")
-    hidden = len(e["orders"]) - MAX_ORDERS_PER_CLIENT
+    hidden = len(e["orders"]) - (limit or len(e["orders"]))
     if hidden > 0:
         lines.append(f"…және тағы {hidden} тапсырыс")
     lines.append(("Қалғаны: " if len(e["orders"]) == 1 else "Жалпы қалғаны: ") + _tg(e["debt"]))
     lines.append("Уақытың болғанда салып жібер.")
     return "\n".join(lines)
+
+
+COPY_BUTTON_MAX = 256  # кнопка «Скопировать» в Telegram берёт текст не длиннее 256 знаков
+MESSAGE_MAX = 4000     # одно сообщение Telegram — до 4096 знаков
+
+
+def split_for_telegram(text: str, size: int = MESSAGE_MAX) -> list[str]:
+    """Режет длинный текст по строкам на куски, каждый влезает в одно сообщение."""
+    parts, cur = [], ""
+    for line in text.split("\n"):
+        while len(line) > size:  # очень длинная строка (русский текст — одна строка)
+            cut = line.rfind("; ", 0, size)
+            cut = cut + 1 if cut > 0 else size
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(line[:cut])
+            line = line[cut:].lstrip()
+        if cur and len(cur) + 1 + len(line) > size:
+            parts.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    if cur:
+        parts.append(cur)
+    return parts
 
 
 def esc(text) -> str:
@@ -125,7 +154,8 @@ def digest(entries: list[dict], days: int, as_html: bool = False) -> tuple[str, 
     """(текст сообщения, id клиентов для кнопок, id показанных заказов).
 
     as_html=True: тексты для клиента в <code>: в Telegram по ним достаточно нажать, и они скопируются
-    (по-русски и по-казахски). Сообщение не длиннее лимита Telegram: что не влезло, придёт в следующий раз.
+    (по-русски и по-казахски). Сообщение не длиннее лимита Telegram, поэтому заказов у клиента не больше
+    MAX_ORDERS_PER_CLIENT (полный текст — кнопка «Текст долга»); что не влезло, придёт в следующий раз.
     """
     e_ = esc if as_html else str
     head = f"Напоминание: не оплачено больше {days} дн.\n"
@@ -137,11 +167,11 @@ def digest(entries: list[dict], days: int, as_html: bool = False) -> tuple[str, 
             block.append(f"  заказ №{o['id']} от {o['day']:%d.%m} ({o['age']} дн.): {fmt_money(o['debt'])}{files}")
         if as_html:
             block.append("  Сообщение клиенту (нажмите на него, чтобы скопировать):")
-            block.append(f"<code>{esc(client_text(e))}</code>")
+            block.append(f"<code>{esc(client_text(e, MAX_ORDERS_PER_CLIENT))}</code>")
             block.append("  Қазақша:")
-            block.append(f"<code>{esc(client_text_kz(e))}</code>")
+            block.append(f"<code>{esc(client_text_kz(e, MAX_ORDERS_PER_CLIENT))}</code>")
         else:
-            block.append(f"  Текст клиенту: «{client_text(e)}»")
+            block.append(f"  Текст клиенту: «{client_text(e, MAX_ORDERS_PER_CLIENT)}»")
         text_block = "\n".join(block)
         if body and len(head) + sum(len(b) + 2 for b in body) + len(text_block) > TELEGRAM_SAFE_LEN:
             break
