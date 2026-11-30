@@ -10,6 +10,7 @@ from ...db.session import session_scope
 from ...money import fmt_money, parse_money
 from ...services import balance, clients as client_svc, payments as pay_svc
 from .. import clientpick
+from .. import team
 from ..common import show
 from ..keyboards import CANCEL, ikb
 
@@ -166,6 +167,7 @@ async def pay_ok(cb: CallbackQuery, state: FSMContext):
         credit = res.credit_after
         dup = res.duplicate
         pid = res.payment.id
+        name = client_svc.get_client(s, data["cid"]).name
     await state.clear()
     text = ("Эта оплата уже была записана.\n" if dup else "Оплата принята.\n") + "\n".join(lines)
     text += f"\n\nОстаток долга клиента: {fmt_money(debt)}"
@@ -173,3 +175,6 @@ async def pay_ok(cb: CallbackQuery, state: FSMContext):
         text += f"\nПереплата: {fmt_money(credit)}"
     await show(cb, text + "\n\nМожно сохранить чек: нажмите кнопку и пришлите скриншот или PDF.",
                ikb([[("Прикрепить чек", f"fl:rc:{pid}")]]))
+    if not dup:
+        await team.report(cb.bot, cb.from_user, f"принял(а) оплату {fmt_money(data['amount'])} от {name}.\n"
+                          f"Остаток долга клиента: {fmt_money(debt)}")

@@ -65,14 +65,15 @@ async def cmd_remind(message: Message, state: FSMContext):
 @router.message(CommandStart())
 @router.message(Command("menu"))
 @router.message(Command("cancel"))
-async def cmd_start(message: Message, state: FSMContext):
+async def cmd_start(message: Message, state: FSMContext, role: str = "owner"):
     await state.clear()
     with session_scope() as s:
         debtors = client_svc.debtors_with_since(s)
     total = sum(d for _, d, _ in debtors)
-    debts = (f"Вам должны: {fmt_money(total)} (человек: {len(debtors)})" if debtors else "Долгов сейчас нет.")
-    await message.answer("Здравствуйте! Это ваш личный бот учёта заказов, денег и долгов.\n"
-                         f"{debts}\n\nВыберите действие в меню.", reply_markup=main_menu())
+    debts = (f"{'Клиенты должны' if role == 'helper' else 'Вам должны'}: {fmt_money(total)} (человек: {len(debtors)})" if debtors else "Долгов сейчас нет.")
+    hello = ("Здравствуйте! Вы помощник: заказы, оплаты, клиенты и калькулятор."
+             if role == "helper" else "Здравствуйте! Это ваш личный бот учёта заказов, денег и долгов.")
+    await message.answer(f"{hello}\n{debts}\n\nВыберите действие в меню.", reply_markup=main_menu(role))
 
 
 @router.message(Command(*SECTION_COMMANDS))

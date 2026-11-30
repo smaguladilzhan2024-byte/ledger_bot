@@ -169,3 +169,22 @@ class Attachment(Base):
     @property
     def kind(self) -> str:
         return "file" if self.order_id is not None else "receipt"
+
+
+class Helper(Base):
+    """Помощник (семья, сотрудник): может оформлять заказы и принимать оплату, но не видит финансы и настройки."""
+    __tablename__ = "helpers"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int] = mapped_column(unique=True)  # Telegram id
+    name: Mapped[str] = mapped_column(String(80))
+    is_active: Mapped[bool] = mapped_column(default=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+
+
+class HelperInvite(Base):
+    """Одноразовая ссылка-приглашение для помощника."""
+    __tablename__ = "helper_invites"
+    token: Mapped[str] = mapped_column(String(32), primary_key=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime)
+    used_by: Mapped[Optional[int]]

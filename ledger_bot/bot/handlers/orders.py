@@ -10,6 +10,7 @@ from ...db.session import session_scope
 from ...money import fmt_money, parse_qty
 from ...services import attachments, catalog, clients as client_svc, orders as order_svc
 from ...services.calc import CALC_TYPES
+from .. import team
 from ..common import show
 from .. import clientpick
 from ..format import line_text, order_text, price_label
@@ -256,3 +257,5 @@ async def confirm_order(cb: CallbackQuery, state: FSMContext):
     rows.append([("Прикрепить файл", f"fl:ao:{oid}")])
     await show(cb, ("Заказ создан.\n\n" if created else "Заказ уже был создан.\n\n") + text,
                ikb(rows))
+    if created:
+        await team.report(cb.bot, cb.from_user, "оформил(а) заказ.\n\n" + text)

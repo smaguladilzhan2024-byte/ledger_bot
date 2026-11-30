@@ -9,8 +9,9 @@ from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, Message
 
 from ...db.session import init_db, session_scope
 from ...errors import ServiceError
-from ...services import backup, export
+from ...services import backup, export, team as team_svc
 from ...timeutil import now
+from .. import team
 from ..common import show
 from ..keyboards import CANCEL, ikb
 
@@ -27,6 +28,7 @@ class SettingsFlow(StatesGroup):
 async def start_settings(message: Message, state: FSMContext):
     await state.clear()
     await message.answer("Настройки и данные", reply_markup=ikb([
+        [("Помощники (семья, сотрудники)", "tm:list")],
         [("Создать резервную копию", "bk:new")], [("Восстановить из копии", "bk:restore")]]))
 
 
@@ -88,3 +90,51 @@ async def restore_do(cb: CallbackQuery, state: FSMContext):
     init_db(CFG["db"])  # переоткрыть соединения
     await state.clear()
     await show(cb, f"Данные восстановлены. Прежняя база сохранена: {safety.name}")
+
+
+# ---------- помощники ----------
+HELPER_RIGHTS = ("Помощник может: оформлять заказы (бот сам считает страницы и цену по файлу), принимать оплату, "
+                 "смотреть клиентов и должников, калькулятор.\n"
+                 "Не может: менять цены и каталог, видеть доходы, расходы и статистику, экспорт, копии базы, "
+                 "отменять заказы, списывать долги и возвращать деньги.\n"
+                 "О каждом его заказе и оплате бот сразу пишет вам.")
+
+
+@router.callback_query(F.data == "tm:list")
+async def helpers_list(cb: CallbackQuery, state: FSMContext):
+    with session_scope() as s:
+        hs = [(h.id, h.name, h.created_at) for h in team_svc.list_helpers(s)]
+    lines = [f"• {n} (с {d:%d.%m.%Y})" for _, n, d in hs] or ["Пока никого."]
+    rows = [[(f"Отключить: {n}", f"tm:rm:{i}")] for i, n, _ in hs]
+    rows.append([("Пригласить помощника", "tm:inv")])
+    await show(cb, "Помощники:\n" + "\n".join(lines) + "\n\n" + HELPER_RIGHTS, ikb(rows))
+
+
+@router.callback_query(F.data == "tm:inv")
+async def helper_invite(cb: CallbackQuery, state: FSMContext):
+    with session_scope() as s:
+        token = team_svc.create_invite(s)
+    me = await cb.bot.me()
+    link = f"https://t.me/{me.username}?start=inv_{token}"
+    await cb.answer()
+    await cb.message.answer(
+        "Отправьте эту ссылку помощнику (брату, сотруднику). Он откроет её и нажмёт «Старт» — "
+        f"и сразу сможет работать.\nСсылка одноразовая и действует {team_svc.INVITE_HOURS} ч.\n\n{link}",
+        disable_web_page_preview=True)
+
+
+@router.callback_query(F.data.regexp(r"^tm:rm:\d+$"))
+async def helper_remove_ask(cb: CallbackQuery, state: FSMContext):
+    hid = int(cb.data.split(":")[2])
+    await show(cb, "Отключить помощника? Он больше не сможет пользоваться ботом. Его заказы и оплаты останутся.",
+               ikb([[("Да, отключить", f"tm:rmy:{hid}")], [("Назад", "tm:list")]]))
+
+
+@router.callback_query(F.data.regexp(r"^tm:rmy:\d+$"))
+async def helper_remove(cb: CallbackQuery, state: FSMContext):
+    with session_scope() as s:
+        h = team_svc.remove_helper(s, int(cb.data.split(":")[2]))
+        name, uid = (h.name, h.user_id) if h else ("Помощник", None)
+    if uid:
+        await team.set_helper_commands(cb.bot, uid, active=False)
+    await show(cb, f"{name} отключён.", ikb([[("К списку помощников", "tm:list")]]))

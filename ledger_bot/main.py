@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .autobackup import autosend_loop
 from .bot.remind import remind_loop
-from .bot.access import OwnerOnly
+from .bot.access import Access
 from .bot.handlers import catalog, clients, files, finance, menu, orders, payments, settings
 from .config import load_config
 from .db import changes
@@ -26,7 +26,7 @@ log = logging.getLogger("ledger_bot")
 
 def build_dispatcher(owner_ids) -> Dispatcher:
     dp = Dispatcher(storage=MemoryStorage())
-    dp.update.outer_middleware(OwnerOnly(owner_ids))
+    dp.update.outer_middleware(Access(owner_ids))
     for r in (menu.router, orders.router, clients.router, payments.router,
               catalog.router, finance.router, settings.router, files.router):
         dp.include_router(r)  # menu первым: кнопки меню прерывают любой ввод
