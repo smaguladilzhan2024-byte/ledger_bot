@@ -1,7 +1,7 @@
 from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import BotCommand, CallbackQuery, Message
 
 from ...db.session import session_scope
 from ...money import fmt_money
@@ -27,6 +27,29 @@ ACTIONS = {
 }
 assert set(ACTIONS) == set(MENU_ITEMS)
 
+# Команды для кнопки «Меню» слева от поля ввода (как у других ботов): работают и на телефоне, и на компьютере.
+# (команда, подпись в списке, кнопка главного меню или своё действие)
+COMMANDS = [
+    ("menu", "🏠 Главное меню", None),
+    ("order", "🧾 Создать заказ", "Создать заказ"),
+    ("clients", "👥 Клиенты", "Клиенты"),
+    ("debtors", "⏳ Должники", "Должники"),
+    ("pay", "💰 Приём оплаты", "Приём оплаты"),
+    ("calc", "🧮 Калькулятор", "Калькулятор"),
+    ("catalog", "📋 Каталог услуг", "Каталог услуг"),
+    ("finance", "💸 Доходы и расходы", "Доходы и расходы"),
+    ("stats", "📊 Финансовая статистика", "Финансовая статистика"),
+    ("remind", "🔔 Долги: напоминание сейчас", None),
+    ("export", "📤 Экспорт в Excel (CSV)", "Экспорт"),
+    ("backup", "💾 Резервная копия базы", None),
+    ("restore", "♻️ Восстановить из копии", None),
+    ("settings", "⚙️ Настройки", "Настройки"),
+    ("cancel", "✖️ Отмена", None),
+]
+BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d, _ in COMMANDS]
+SECTION_COMMANDS = {c: item for c, _, item in COMMANDS if item}
+assert set(SECTION_COMMANDS.values()) <= set(ACTIONS)
+
 
 @router.message(Command("remind"))
 async def cmd_remind(message: Message, state: FSMContext):
@@ -50,6 +73,23 @@ async def cmd_start(message: Message, state: FSMContext):
     debts = (f"Вам должны: {fmt_money(total)} (человек: {len(debtors)})" if debtors else "Долгов сейчас нет.")
     await message.answer("Здравствуйте! Это ваш личный бот учёта заказов, денег и долгов.\n"
                          f"{debts}\n\nВыберите действие в меню.", reply_markup=main_menu())
+
+
+@router.message(Command(*SECTION_COMMANDS))
+async def cmd_section(message: Message, state: FSMContext, command):
+    """/order, /clients, … — то же самое, что кнопка главного меню; прерывают незаконченный ввод."""
+    await state.clear()
+    await ACTIONS[SECTION_COMMANDS[command.command]](message, state)
+
+
+@router.message(Command("backup"))
+async def cmd_backup(message: Message, state: FSMContext):
+    await settings.send_backup(message, state)
+
+
+@router.message(Command("restore"))
+async def cmd_restore(message: Message, state: FSMContext):
+    await settings.ask_restore(message, state)
 
 
 @router.callback_query(F.data == "x:cancel")

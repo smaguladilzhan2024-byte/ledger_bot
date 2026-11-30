@@ -240,3 +240,31 @@ def test_greeting_shows_debts(db):
                                client_id=cid, key="g")
     text = run(start())
     assert text.startswith("Здравствуйте!") and "Вам должны: 200 ₸ (человек: 1)" in text
+
+
+def test_menu_button_and_commands_open_sections(db, tmp_path):
+    from aiogram.methods import SetChatMenuButton, SetMyCommands
+    from ledger_bot.bot.handlers import menu as menu_h, settings as settings_h
+    from ledger_bot.main import setup_menu
+    settings_h.CFG.update(db=db, backups=tmp_path / "bk")
+    for c in menu_h.BOT_COMMANDS:  # правила Telegram: 1–32 знака, латиница в нижнем регистре, цифры, _
+        assert c.command.islower() and len(c.command) <= 32 and 3 <= len(c.description) <= 256
+
+    async def scenario():
+        h = Harness()
+        await setup_menu(h.bot, [OWNER])
+        calls = list(h.session.calls)
+        out = {}
+        for cmd in ("order", "clients", "debtors", "pay", "calc", "catalog", "settings", "restore"):
+            await h.say(f"/{cmd}")
+            out[cmd] = h.last_text()
+        before = len(h.session.calls)
+        await h.say("/backup")
+        out["backup"] = [type(c).__name__ for c in h.session.calls[before:]]
+        return calls, out
+    calls, out = run(scenario())
+    assert any(isinstance(c, SetMyCommands) for c in calls)
+    buttons = [c for c in calls if isinstance(c, SetChatMenuButton)]
+    assert {c.chat_id for c in buttons} == {None, OWNER} and all(c.menu_button.type == "commands" for c in buttons)
+    assert "Для кого заказ" in out["order"] and "Настройки" in out["settings"]
+    assert "Пришлите файл копии" in out["restore"] and "SendDocument" in out["backup"]

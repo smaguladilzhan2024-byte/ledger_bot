@@ -3,7 +3,7 @@ import logging
 import os
 
 from aiogram import Bot, Dispatcher
-from aiogram.types import BotCommand
+from aiogram.types import MenuButtonCommands
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import ErrorEvent
 from aiohttp import web
@@ -32,6 +32,19 @@ def build_dispatcher(owner_ids) -> Dispatcher:
         dp.include_router(r)  # menu первым: кнопки меню прерывают любой ввод
     dp.errors.register(on_error)
     return dp
+
+
+async def setup_menu(bot: Bot, owner_ids) -> None:
+    """Список команд и кнопка «Меню» слева от поля ввода (вместо кнопки веб-приложения «Открыть»)."""
+    try:
+        await bot.set_my_commands(menu.BOT_COMMANDS)
+    except Exception:
+        log.warning("Не удалось обновить список команд бота")
+    for chat_id in (None, *owner_ids):  # по умолчанию и в чатах владельцев (там могла быть своя кнопка)
+        try:
+            await bot.set_chat_menu_button(chat_id=chat_id, menu_button=MenuButtonCommands())
+        except Exception:
+            log.warning("Не удалось поставить кнопку меню (чат %s)", chat_id)
 
 
 async def on_error(event: ErrorEvent):
@@ -106,16 +119,7 @@ async def main():
     settings.CFG.update(db=cfg.database_path, backups=cfg.backup_dir, remind_days=cfg.debt_remind_days)
     attachments.RETENTION_DAYS = cfg.file_retention_days
     bot = Bot(cfg.bot_token)
-    try:
-        await bot.set_my_commands([
-            BotCommand(command="menu", description="Главное меню"),
-            BotCommand(command="remind", description="Долги: напоминание сейчас"),
-            BotCommand(command="backup", description="Копия базы"),
-            BotCommand(command="restore", description="Восстановить из копии"),
-            BotCommand(command="cancel", description="Отмена"),
-        ])
-    except Exception:
-        log.warning("Не удалось обновить список команд бота")
+    await setup_menu(bot, cfg.owner_ids)
     dp = build_dispatcher(cfg.owner_ids)
     task = asyncio.create_task(backup_loop(cfg.database_path, cfg.backup_dir))
     send_task = asyncio.create_task(autosend_loop(bot, cfg.owner_ids, cfg.database_path, cfg.backup_dir))
