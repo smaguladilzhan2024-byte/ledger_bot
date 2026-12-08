@@ -1,6 +1,7 @@
 """Подсчёт страниц присланного файла и заказ в один шаг."""
 import io
 import zipfile
+from pathlib import Path
 
 import pytest
 from pypdf import PdfWriter
@@ -90,10 +91,14 @@ def test_images_count_as_one_and_unsupported_or_broken_files_are_none():
     assert pagecount.count_pages(None, "scan.png", "document") == 1
     assert pagecount.count_pages(b"x", "slides.pptx", "document") is None
     assert pagecount.count_pages(b"x", "old.doc", "document") is None
+    assert pagecount.count_pages(b"x" * 2000, "old.ppt", "document") is None
+    assert pagecount.count_pages(b"{\rtf1 text}", "plain.rtf", "document") is None
+    assert pagecount.count_pages(b"x", "slides.key", "document") is None
     assert pagecount.count_pages(b"not a pdf", "bad.pdf", "document") is None
     assert pagecount.count_pages(b"not a zip", "bad.docx", "document") is None
     assert pagecount.count_pages(None, "file.pdf", "document") is None
-    assert not pagecount.needs_download("slides.pptx", "document") and pagecount.needs_download("a.pdf", "document")
+    assert not pagecount.needs_download("slides.key", "document") and pagecount.needs_download("a.pdf", "document")
+    assert all(pagecount.needs_download(n, "document") for n in ("s.pptx", "S.PPT", "old.doc", "a.rtf"))
 
 
 # ---------- в боте ----------
@@ -190,12 +195,12 @@ def test_several_files_at_once_go_to_one_offer_and_one_order(db, pdf_downloads, 
 def test_unknown_format_asks_for_pages_then_prices(db):
     async def scenario():
         h = Harness()
-        await h.send_file("slides.pptx")
+        await h.send_file("slides.key")
         ask = h.last_text()
         await h.say("10")
         return ask, h.last_text()
     ask, priced = run(scenario())
-    assert "Не смог посчитать страницы: «slides.pptx»" in ask
+    assert "Не смог посчитать страницы: «slides.key»" in ask
     assert "Односторонняя печать: 350 ₸" in priced and "Двухсторонняя печать: 275 ₸" in priced
 
 
@@ -215,3 +220,34 @@ def test_file_too_big_is_not_downloaded(db, monkeypatch):
         async def download(self, *a, **k):
             raise AssertionError("не должен скачивать")
     assert asyncio.run(files.fetch_bytes(Bot(), "id", files.MAX_DOWNLOAD + 1)) is None
+
+
+# ---------- презентации и старые форматы Word (файлы сделаны в Word и PowerPoint) ----------
+DATA = Path(__file__).parent / "data"
+
+
+@pytest.mark.parametrize("name", ["report.doc", "report.rtf", "slides.ppt", "slides.pptx"])
+def test_office_files_made_by_word_and_powerpoint(name):
+    # report.* — 3 страницы; slides.* — 4 слайда, один скрытый: печатается 3
+    assert pagecount.count_pages_ex((DATA / name).read_bytes(), name, "document") == (3, True)
+
+
+def test_pptx_without_app_xml_counts_visible_slides():
+    src = zipfile.ZipFile(io.BytesIO((DATA / "slides.pptx").read_bytes()))
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as zf:
+        for item in src.infolist():
+            if item.filename != "docProps/app.xml":
+                zf.writestr(item, src.read(item))
+    assert pagecount.count_pages_ex(buf.getvalue(), "slides.pptx", "document") == (3, True)
+
+
+def test_send_presentation_shows_slides_as_pages(db, pdf_downloads):
+    pdf_downloads.append((DATA / "slides.pptx").read_bytes())
+
+    async def scenario():
+        h = Harness()
+        await h.send_file("slides.pptx")
+        return h.last_text()
+    text = run(scenario())
+    assert "«slides.pptx»: 3 стр." in text and "Односторонняя печать: 105 ₸" in text

@@ -1,10 +1,11 @@
 """Подсчёт страниц присланного файла (файл читается в памяти и нигде не сохраняется).
 
-Точно: PDF и картинки. Для DOCX и ODT берётся число страниц, которое записала программа при сохранении
-(Word и LibreOffice это делают). Если его нет (Google Docs, WPS, онлайн-конвертеры, сгенерированные файлы),
-страницы DOCX оцениваются по тексту, шрифту, полям, таблицам и картинкам — это приблизительно
+Точно: PDF, картинки и презентации (PPTX, PPT: страниц столько, сколько слайдов, скрытые слайды не печатаются).
+Для DOCX, ODT, DOC и RTF берётся число страниц, которое записала программа при сохранении
+(Word и LibreOffice это делают). Если его нет в DOCX (Google Docs, WPS, онлайн-конвертеры, сгенерированные файлы),
+страницы оцениваются по тексту, шрифту, полям, таблицам и картинкам — это приблизительно
 (count_pages_ex вернёт exact=False).
-Остальные форматы (DOC, PPTX и т.д.) не считаются: тогда число страниц вводят вручную.
+Остальные форматы не считаются: тогда число страниц вводят вручную.
 """
 import io
 import math
@@ -13,7 +14,8 @@ import zipfile
 import xml.etree.ElementTree as ET
 
 IMAGE_EXT = (".jpg", ".jpeg", ".png", ".webp", ".heic")
-COUNTABLE_EXT = (".pdf", ".docx", ".odt") + IMAGE_EXT
+DOWNLOAD_EXT = (".pdf", ".docx", ".odt", ".pptx", ".doc", ".ppt", ".rtf")  # их нужно скачать и разобрать
+COUNTABLE_EXT = DOWNLOAD_EXT + IMAGE_EXT
 MAX_META = 1_000_000    # метаданные в архиве не больше ~1 МБ
 MAX_BODY = 40_000_000   # текст документа (document.xml) не больше ~40 МБ
 
@@ -21,7 +23,7 @@ MAX_BODY = 40_000_000   # текст документа (document.xml) не бо
 def needs_download(file_name: str | None, media: str) -> bool:
     """Нужно ли скачивать файл, чтобы посчитать страницы (картинки считаются без скачивания)."""
     name = (file_name or "").lower()
-    return media == "document" and name.endswith((".pdf", ".docx", ".odt"))
+    return media == "document" and name.endswith(DOWNLOAD_EXT)
 
 
 def is_image(file_name: str | None, media: str) -> bool:
@@ -58,6 +60,43 @@ def _docx_saved(data: bytes) -> int | None:
 def _odt(data: bytes) -> int | None:
     xml = _zip_member(data, "meta.xml")
     m = re.search(r'page-count="(\d+)"', xml or "")
+    return int(m.group(1)) or None if m else None
+
+
+def _pptx(data: bytes) -> int | None:
+    """Слайдов для печати: всего минус скрытые. Сначала из docProps/app.xml, иначе по самим слайдам."""
+    xml = _zip_member(data, "docProps/app.xml") or ""
+    m = re.search(r"<Slides>\s*(\d+)\s*</Slides>", xml)
+    if m:
+        h = re.search(r"<HiddenSlides>\s*(\d+)\s*</HiddenSlides>", xml)
+        return (int(m.group(1)) - (int(h.group(1)) if h else 0)) or None
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        n = 0
+        for info in zf.infolist():
+            if not re.fullmatch(r"ppt/slides/slide\d+\.xml", info.filename) or info.file_size > MAX_BODY:
+                continue
+            with zf.open(info) as f:
+                head = f.read(4096).decode("utf-8", "ignore")
+            if not re.search(r'<p:sld\b[^>]*\bshow="(0|false)"', head):  # show="0" — скрытый слайд
+                n += 1
+    return n or None
+
+
+def _ole(data: bytes, slides: bool) -> int | None:
+    """Старые форматы Office (DOC, PPT): число страниц или слайдов из свойств документа."""
+    import olefile
+    if not olefile.isOleFile(data):
+        return None
+    with olefile.OleFileIO(io.BytesIO(data)) as ole:
+        meta = ole.get_metadata()
+    if slides:
+        return ((meta.slides or 0) - (meta.hidden_slides or 0)) or None
+    return meta.num_pages or None
+
+
+def _rtf(data: bytes) -> int | None:
+    r"""RTF: Word записывает число страниц в заголовок: {\info ... {\nofpages N}}."""
+    m = re.search(rb"\\nofpages\s*(\d+)", data[:MAX_META])
     return int(m.group(1)) or None if m else None
 
 
@@ -250,6 +289,14 @@ def count_pages_ex(data: bytes | None, file_name: str | None, media: str) -> tup
             return _docx(data)
         if name.endswith(".odt"):
             return _odt(data), True
+        if name.endswith(".pptx"):
+            return _pptx(data), True
+        if name.endswith(".doc"):
+            return _ole(data, slides=False), True
+        if name.endswith(".ppt"):
+            return _ole(data, slides=True), True
+        if name.endswith(".rtf"):
+            return _rtf(data), True
     except Exception:  # битый или защищённый файл
         return None, True
     return None, True

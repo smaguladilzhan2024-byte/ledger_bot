@@ -4,3 +4,4 @@ python-dotenv>=1.0
 tzdata
 pytest>=8
 pypdf>=4,<7
+olefile>=0.46
