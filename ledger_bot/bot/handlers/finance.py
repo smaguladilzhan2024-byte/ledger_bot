@@ -19,6 +19,18 @@ router = Router()
 KIND = {"income": "Доход", "expense": "Расход"}
 
 
+STALE = "Эта кнопка устарела. Начните заново: «Доходы и расходы»."
+
+
+async def _fresh(cb: CallbackQuery, state: FSMContext, *keys) -> dict | None:
+    """Данные ввода или None (и предупреждение), если кнопка из старого, уже законченного ввода."""
+    d = await state.get_data()
+    if all(k in d for k in keys):
+        return d
+    await cb.answer(STALE, show_alert=True)
+    return None
+
+
 class FinFlow(StatesGroup):
     amount = State()
     date_text = State()
@@ -59,6 +71,8 @@ async def _ask_category(event, state):
 
 @router.callback_query(F.data.in_({"fd:today", "fd:yest"}))
 async def date_quick(cb: CallbackQuery, state: FSMContext):
+    if not await _fresh(cb, state, "kind", "amount"):
+        return
     d = today() - timedelta(days=1 if cb.data == "fd:yest" else 0)
     await state.update_data(day=d.isoformat())
     await _ask_category(cb, state)
@@ -66,6 +80,8 @@ async def date_quick(cb: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data == "fd:other")
 async def date_other(cb: CallbackQuery, state: FSMContext):
+    if not await _fresh(cb, state, "kind", "amount"):
+        return
     await state.set_state(FinFlow.date_text)
     await show(cb, "Введите дату в формате ДД.ММ.ГГГГ:", ikb([CANCEL]))
 
@@ -85,11 +101,16 @@ async def date_text(message: Message, state: FSMContext):
 @router.callback_query(F.data.startswith("fc:"))
 async def category(cb: CallbackQuery, state: FSMContext):
     val = cb.data[3:]
+    d = await _fresh(cb, state, "kind", "amount", "day", "cats")
+    if not d:
+        return
     if val == "new":
         await state.set_state(FinFlow.category_text)
         await show(cb, "Название категории:", ikb([CANCEL]))
         return
-    d = await state.get_data()
+    if not val.isdigit() or int(val) >= len(d["cats"]):
+        await cb.answer(STALE, show_alert=True)
+        return
     await state.update_data(category=d["cats"][int(val)])
     await _ask_desc(cb, state)
 
@@ -158,6 +179,8 @@ async def op_card(cb: CallbackQuery, state: FSMContext):
     tid = int(cb.data[3:])
     with session_scope() as s:
         t = s.get(Transaction, tid)
+        if not t:
+            raise ServiceError("Операция не найдена.")
         text = (f"{KIND[t.kind]} {fmt_money(t.amount_minor)}\nДата: {t.date:%d.%m.%Y}\nКатегория: {t.category}\n"
                 f"Описание: {t.description or '—'}\nПримечание: {t.note or '—'}"
                 + ("\nАННУЛИРОВАНА" if t.voided_at else ""))

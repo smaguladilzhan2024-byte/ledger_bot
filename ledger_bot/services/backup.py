@@ -6,13 +6,16 @@ from ..errors import ServiceError
 from ..timeutil import now
 
 
-def create_backup(db_path: str, backup_dir: Path, keep: int = 30) -> Path:
+def create_backup(db_path: str, backup_dir: Path, keep: int = 30, prefix: str = "ledger") -> Path:
+    """Копия базы. Старые копии удаляются только среди файлов с тем же prefix:
+    частые автокопии («auto») не вытесняют ежедневные и ручные («ledger»)."""
     backup_dir = Path(backup_dir)
     backup_dir.mkdir(parents=True, exist_ok=True)
-    dest = backup_dir / f"ledger_{now():%Y%m%d_%H%M%S}.db"
+    stamp = f"{now():%Y%m%d_%H%M%S}"
+    dest = backup_dir / f"{prefix}_{stamp}.db"
     i = 1
     while dest.exists():
-        dest = backup_dir / f"ledger_{now():%Y%m%d_%H%M%S}_{i}.db"
+        dest = backup_dir / f"{prefix}_{stamp}_{i}.db"
         i += 1
     src = sqlite3.connect(db_path)
     dst = sqlite3.connect(dest)
@@ -21,7 +24,7 @@ def create_backup(db_path: str, backup_dir: Path, keep: int = 30) -> Path:
     finally:
         dst.close()
         src.close()
-    for old in sorted(backup_dir.glob("ledger_*.db"))[:-keep]:
+    for old in sorted(backup_dir.glob(f"{prefix}_*.db"))[:-keep]:
         old.unlink(missing_ok=True)
     return dest
 
@@ -52,7 +55,7 @@ def validate_db_file(path: Path) -> None:
 def restore_backup(src_path: Path, db_path: str, backup_dir: Path) -> Path:
     """Проверяет файл, делает страховочную копию текущей базы и заменяет её содержимое."""
     validate_db_file(src_path)
-    safety = create_backup(db_path, backup_dir)
+    safety = create_backup(db_path, backup_dir, keep=10, prefix="before_restore")
     dispose_engine()
     src = sqlite3.connect(f"file:{src_path}?mode=ro", uri=True)
     dst = sqlite3.connect(db_path)

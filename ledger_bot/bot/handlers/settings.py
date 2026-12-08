@@ -1,5 +1,3 @@
-import tempfile
-from datetime import datetime
 from pathlib import Path
 
 from aiogram import Bot, F, Router
@@ -7,6 +5,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BufferedInputFile, CallbackQuery, FSInputFile, Message
 
+from ...db import changes
 from ...db.session import init_db, session_scope
 from ...errors import ServiceError
 from ...services import backup, export, team as team_svc
@@ -17,7 +16,14 @@ from ..keyboards import CANCEL, ikb
 
 router = Router()
 CFG: dict = {}  # заполняется в main: {"db": путь, "backups": папка}
-MAX_FILE = 50 * 1024 * 1024
+MAX_FILE = 20 * 1024 * 1024  # Telegram отдаёт ботам файлы только до 20 МБ
+UPLOAD_NAME = "_restore_upload.db"  # присланный файл копии; перезаписывается и удаляется после восстановления
+
+
+def _upload_path() -> Path:
+    d = Path(CFG["backups"])
+    d.mkdir(parents=True, exist_ok=True)
+    return d / UPLOAD_NAME
 
 
 class SettingsFlow(StatesGroup):
@@ -73,10 +79,14 @@ async def restore_ask(cb: CallbackQuery, state: FSMContext):
 async def got_file(message: Message, state: FSMContext, bot: Bot):
     doc = message.document
     if doc.file_size and doc.file_size > MAX_FILE:
-        raise ServiceError("Файл слишком большой (лимит 50 МБ).")
-    tmp = Path(tempfile.mkdtemp()) / "restore.db"
+        raise ServiceError("Файл слишком большой: Telegram отдаёт ботам файлы только до 20 МБ.")
+    tmp = _upload_path()
     await bot.download(doc, destination=tmp)
-    backup.validate_db_file(tmp)  # понятная ошибка, пока ничего не тронуто
+    try:
+        backup.validate_db_file(tmp)  # понятная ошибка, пока ничего не тронуто
+    except ServiceError:
+        tmp.unlink(missing_ok=True)
+        raise
     await state.set_state(SettingsFlow.confirm)
     await state.update_data(path=str(tmp))
     await message.answer("Файл проверен. Заменить текущие данные данными из этой копии?",
@@ -86,8 +96,16 @@ async def got_file(message: Message, state: FSMContext, bot: Bot):
 @router.callback_query(F.data == "bk:yes", SettingsFlow.confirm)
 async def restore_do(cb: CallbackQuery, state: FSMContext):
     d = await state.get_data()
-    safety = backup.restore_backup(Path(d["path"]), CFG["db"], CFG["backups"])
-    init_db(CFG["db"])  # переоткрыть соединения
+    src = Path(d["path"])
+    if not src.exists():
+        await state.clear()
+        raise ServiceError("Файл копии не найден. Пришлите его ещё раз: Настройки → Восстановить из копии.")
+    try:
+        safety = backup.restore_backup(src, CFG["db"], CFG["backups"])
+    finally:
+        init_db(CFG["db"])  # переоткрыть соединения (и после ошибки, иначе база останется закрытой)
+    src.unlink(missing_ok=True)
+    changes.mark_dirty()  # восстановленные данные сразу уходят копией в Telegram
     await state.clear()
     await show(cb, f"Данные восстановлены. Прежняя база сохранена: {safety.name}")
 

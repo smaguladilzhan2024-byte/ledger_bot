@@ -8,6 +8,7 @@ from sqlalchemy import select
 
 from ...db.models import Order
 from ...db.session import session_scope
+from ...errors import ServiceError
 from ...money import fmt_money, parse_money
 from ...timeutil import today
 from ...services import balance, clients as client_svc, orders as order_svc, payments as pay_svc, reminders
@@ -17,6 +18,13 @@ from ..format import client_text, fmt_dt, order_text
 from ..keyboards import CANCEL, ikb
 
 router = Router()
+
+
+def _order(s, oid: int) -> Order:
+    o = s.get(Order, oid)
+    if not o:
+        raise ServiceError("Заказ не найден.")
+    return o
 
 
 class ClientFlow(StatesGroup):
@@ -211,7 +219,7 @@ async def client_orders(cb: CallbackQuery, state: FSMContext):
 async def order_card(cb: CallbackQuery, state: FSMContext):
     oid = int(cb.data.split(":")[2])
     with session_scope() as s:
-        o = s.get(Order, oid)
+        o = _order(s, oid)
         text, cid, active = order_text(s, o), o.client_id, o.status == "active"
         debt = balance.order_debt(s, o)
     rows = []
@@ -245,7 +253,10 @@ async def cancel_do(cb: CallbackQuery, state: FSMContext):
 async def writeoff_ask(cb: CallbackQuery, state: FSMContext):
     oid = int(cb.data.split(":")[2])
     with session_scope() as s:
-        debt = balance.order_debt(s, s.get(Order, oid))
+        o = _order(s, oid)
+        if o.status != "active":
+            raise ServiceError("Заказ отменён, списывать нечего.")
+        debt = balance.order_debt(s, o)
     await state.set_state(ClientFlow.writeoff)
     await state.update_data(oid=oid, key=uuid.uuid4().hex)
     await show(cb, f"Долг по заказу №{oid}: {fmt_money(debt)}.\nСумма списания (не считается полученными деньгами):",

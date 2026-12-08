@@ -7,6 +7,7 @@ from aiogram.types import CallbackQuery, Message
 
 from ...db.models import Order
 from ...db.session import session_scope
+from ...errors import ServiceError
 from ...money import fmt_money, parse_money
 from ...services import balance, clients as client_svc, payments as pay_svc
 from .. import clientpick
@@ -100,6 +101,8 @@ async def from_card(cb: CallbackQuery, state: FSMContext):
     else:
         with session_scope() as s:
             o = s.get(Order, int(val))
+            if not o or o.client_id is None:
+                raise ServiceError("Заказ не найден.")
             cid = o.client_id
         await _begin(cb, state, cid, int(val))
 
@@ -139,6 +142,9 @@ async def _confirm(event, state, amount):
 @router.callback_query(F.data == "pa:full")
 async def pay_full(cb: CallbackQuery, state: FSMContext):
     data = await state.get_data()
+    if "cid" not in data:
+        await cb.answer("Начните заново: «Приём оплаты»", show_alert=True)
+        return
     with session_scope() as s:
         debt = sum(balance.order_debt(s, s.get(Order, oid)) for oid in data["selected"]) if data["selected"] \
             else balance.client_debt(s, data["cid"])

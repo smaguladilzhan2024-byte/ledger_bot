@@ -4,6 +4,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from ...db.session import session_scope
+from ...errors import ServiceError
 from ...money import parse_money
 from ...services import catalog as cat
 from ...services.calc import CALC_TYPES
@@ -53,6 +54,8 @@ async def category(cb: CallbackQuery, state: FSMContext):
     cid = int(cb.data.split(":")[2])
     with session_scope() as s:
         c = s.get(cat.Category, cid)
+        if not c:
+            raise ServiceError("Категория не найдена.")
         rows = [[(("⏸ " if not sv.is_active else "") + f"{sv.name} — {price_label(sv)}", f"cg:svc:{sv.id}")]
                 for sv in cat.list_services(s, category_id=cid)]
         name = c.name

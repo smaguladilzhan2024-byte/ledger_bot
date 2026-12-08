@@ -150,6 +150,42 @@ def esc(text) -> str:
     return html.escape(str(text), quote=False)
 
 
+def _block(e: dict, as_html: bool, n: int, with_texts: bool = True, with_files: bool = True) -> str:
+    """Блок одного должника: n первых заказов и (если with_texts) готовые тексты для клиента."""
+    e_ = esc if as_html else str
+    block = [f"{e_(e['name'])} — долг {fmt_money(e['debt'])}"]
+    for o in e["orders"][:n]:
+        files = f", файл: {e_(', '.join(o['files']))}" if o["files"] and with_files else ""
+        block.append(f"  заказ №{o['id']} от {o['day']:%d.%m} ({o['age']} дн.): {fmt_money(o['debt'])}{files}")
+    hidden = len(e["orders"]) - n
+    if hidden > 0:
+        block.append(f"  …и ещё заказов: {hidden}")
+    if not with_texts:
+        block.append("  Текст для клиента — кнопка «Текст долга».")
+    elif as_html:
+        block.append("  Сообщение клиенту (нажмите на него, чтобы скопировать):")
+        block.append(f"<code>{esc(client_text(e, n))}</code>")
+        block.append("  Қазақша:")
+        block.append(f"<code>{esc(client_text_kz(e, n))}</code>")
+    else:
+        block.append(f"  Текст клиенту: «{client_text(e, n)}»")
+    return "\n".join(block)
+
+
+def _fit_block(e: dict, as_html: bool, limit: int) -> tuple[str, int]:
+    """(блок, сколько заказов в нём показано). Блок не длиннее limit: сначала убираются заказы,
+    потом тексты для клиента (они есть по кнопке «Текст долга»), в крайнем случае — имена файлов."""
+    top = max(1, min(MAX_ORDERS_PER_CLIENT, len(e["orders"])))
+    variants = ([(n, True, True) for n in range(top, 0, -1)]
+                + [(n, False, True) for n in range(top, 0, -1)]
+                + [(1, False, False)])
+    for n, texts, files in variants:
+        b = _block(e, as_html, n, texts, files)
+        if len(b) <= limit:
+            return b, n
+    return b[:limit], 1
+
+
 def digest(entries: list[dict], days: int, as_html: bool = False) -> tuple[str, list[int], list[int]]:
     """(текст сообщения, id клиентов для кнопок, id показанных заказов).
 
@@ -157,27 +193,15 @@ def digest(entries: list[dict], days: int, as_html: bool = False) -> tuple[str, 
     (по-русски и по-казахски). Сообщение не длиннее лимита Telegram, поэтому заказов у клиента не больше
     MAX_ORDERS_PER_CLIENT (полный текст — кнопка «Текст долга»); что не влезло, придёт в следующий раз.
     """
-    e_ = esc if as_html else str
     head = f"Напоминание: не оплачено больше {days} дн.\n"
     body, order_ids, client_ids = [], [], []
     for e in entries[:MAX_CLIENTS]:
-        block = [f"{e_(e['name'])} — долг {fmt_money(e['debt'])}"]
-        for o in e["orders"][:MAX_ORDERS_PER_CLIENT]:
-            files = f", файл: {e_(', '.join(o['files']))}" if o["files"] else ""
-            block.append(f"  заказ №{o['id']} от {o['day']:%d.%m} ({o['age']} дн.): {fmt_money(o['debt'])}{files}")
-        if as_html:
-            block.append("  Сообщение клиенту (нажмите на него, чтобы скопировать):")
-            block.append(f"<code>{esc(client_text(e, MAX_ORDERS_PER_CLIENT))}</code>")
-            block.append("  Қазақша:")
-            block.append(f"<code>{esc(client_text_kz(e, MAX_ORDERS_PER_CLIENT))}</code>")
-        else:
-            block.append(f"  Текст клиенту: «{client_text(e, MAX_ORDERS_PER_CLIENT)}»")
-        text_block = "\n".join(block)
+        text_block, shown = _fit_block(e, as_html, TELEGRAM_SAFE_LEN - len(head) - 2)
         if body and len(head) + sum(len(b) + 2 for b in body) + len(text_block) > TELEGRAM_SAFE_LEN:
             break
         body.append(text_block)
         client_ids.append(e["client_id"])
-        order_ids += [o["id"] for o in e["orders"][:MAX_ORDERS_PER_CLIENT]]
+        order_ids += [o["id"] for o in e["orders"][:shown]]
     text = head + "\n" + "\n\n".join(body)
     if len(entries) > len(body):
         text += f"\n\n…и ещё должников: {len(entries) - len(body)} (придут в следующем напоминании)"
