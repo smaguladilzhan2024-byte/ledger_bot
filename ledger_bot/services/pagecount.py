@@ -120,27 +120,48 @@ def _on(el) -> bool:
     return el is not None and (el.get(W + "val") or "1").lower() not in ("0", "false", "off")
 
 
+AUTO_SPACING = 14.0  # «Авто» интервал до/после абзаца в Word — 14 пт, между двумя такими абзацами не удваивается
+
+
 def _spacing(sp, line, before, after):
-    """Межстрочный интервал (множитель) и отступы до/после абзаца (пт)."""
+    """Межстрочный интервал (множитель) и отступы до/после абзаца (пт).
+
+    beforeAutospacing/afterAutospacing («Авто» в Word) важнее числа в before/after. Соседние «авто»-отступы
+    Word не складывает, поэтому каждому абзацу засчитывается половина сверху и половина снизу: между двумя
+    такими абзацами получается ровно 14 пт.
+    """
     if sp is None:
         return line, before, after
     if sp.get(W + "line") is not None:
         if sp.get(W + "lineRule") in (None, "auto"):
             line = _num(sp, "line", 240) / 240
-    if sp.get(W + "before") is not None:
+    if sp.get(W + "beforeAutospacing") is not None and _flag(sp, "beforeAutospacing"):
+        before = AUTO_SPACING / 2
+    elif sp.get(W + "before") is not None:
         before = _num(sp, "before", 0) / 20
-    if sp.get(W + "after") is not None:
+    if sp.get(W + "afterAutospacing") is not None and _flag(sp, "afterAutospacing"):
+        after = AUTO_SPACING / 2
+    elif sp.get(W + "after") is not None:
         after = _num(sp, "after", 0) / 20
     return line, before, after
 
 
+def _flag(el, attr: str) -> bool:
+    return (el.get(W + attr) or "1").lower() not in ("0", "false", "off")
+
+
 class _Fmt:
-    """Шрифт и интервалы по умолчанию и по стилям абзацев из styles.xml."""
+    """Шрифт и интервалы абзацев: значения по умолчанию (docDefaults) и стили из styles.xml.
+
+    Стиль наследует свойства родителя (basedOn). Абзац без явного стиля получает стиль по умолчанию
+    («Обычный», w:default="1"): в нём часто свой кегль и интервал, отличные от docDefaults.
+    """
 
     def __init__(self, styles_xml: str | None):
         self.size, self.line, self.before, self.after = 11.0, 1.0, 0.0, 0.0
-        self.styles: dict[str, tuple] = {}
-        self.breaks: dict[str, bool] = {}  # стили, которые начинаются с новой страницы
+        self.default_style: str | None = None
+        self._raw: dict[str, ET.Element] = {}
+        self._cache: dict[str | None, tuple] = {}
         if not styles_xml:
             return
         root = ET.fromstring(styles_xml)
@@ -150,28 +171,46 @@ class _Fmt:
             self.line, self.before, self.after = _spacing(
                 dd.find(f"{W}pPrDefault/{W}pPr/{W}spacing"), self.line, self.before, self.after)
         for st in root.findall(f"{W}style"):
-            if st.get(W + "type") != "paragraph":
+            if st.get(W + "type") != "paragraph" or not st.get(W + "styleId"):
                 continue
-            size = _num(st.find(f"{W}rPr/{W}sz"), "val", 0) / 2 or None
-            sp = _spacing(st.find(f"{W}pPr/{W}spacing"), None, None, None)
-            brk = st.find(f"{W}pPr/{W}pageBreakBefore")
-            self.styles[st.get(W + "styleId")] = (size, sp)
-            if brk is not None:
-                self.breaks[st.get(W + "styleId")] = _on(brk)
+            self._raw[st.get(W + "styleId")] = st
+            if _flag(st, "default") and st.get(W + "default") is not None:
+                self.default_style = st.get(W + "styleId")
+
+    def resolve(self, style_id: str | None) -> tuple[float, float, float, float, bool]:
+        """(кегль, межстрочный множитель, отступ до, отступ после, с новой страницы) для стиля абзаца."""
+        sid = style_id if style_id in self._raw else self.default_style
+        if sid in self._cache:
+            return self._cache[sid]
+        chain, cur = [], sid
+        while cur in self._raw and cur not in chain and len(chain) < 20:  # от стиля к самому дальнему родителю
+            chain.append(cur)
+            based = self._raw[cur].find(f"{W}basedOn")
+            cur = based.get(W + "val") if based is not None else None
+        size, line, before, after, brk = self.size, self.line, self.before, self.after, False
+        for s in reversed(chain):  # от родителя к стилю: потомок переопределяет
+            st = self._raw[s]
+            size = _num(st.find(f"{W}rPr/{W}sz"), "val", 0) / 2 or size
+            line, before, after = _spacing(st.find(f"{W}pPr/{W}spacing"), line, before, after)
+            b = st.find(f"{W}pPr/{W}pageBreakBefore")
+            if b is not None:
+                brk = _on(b)
+        self._cache[sid] = (size, line, before, after, brk)
+        return self._cache[sid]
+
+
+def _style_id(p) -> str | None:
+    ps = p.find(f"{W}pPr/{W}pStyle")
+    return ps.get(W + "val") if ps is not None else None
 
 
 def _para_height(p, width: float, fmt: _Fmt) -> float:
     """Высота абзаца в пунктах."""
     ppr = p.find(f"{W}pPr")
-    pstyle = ppr.find(f"{W}pStyle") if ppr is not None else None
-    s_size, (s_line, s_before, s_after) = fmt.styles.get(
-        pstyle.get(W + "val") if pstyle is not None else None, (None, (None, None, None)))
-    line = s_line if s_line is not None else fmt.line
-    before = s_before if s_before is not None else fmt.before
-    after = s_after if s_after is not None else fmt.after
+    s_size, line, before, after, _ = fmt.resolve(_style_id(p))
     line, before, after = _spacing(ppr.find(f"{W}spacing") if ppr is not None else None, line, before, after)
     sizes = [_num(sz, "val", 0) / 2 for sz in p.iter(f"{W}sz")]
-    size = max([x for x in sizes if x] or [s_size or fmt.size])
+    size = max([x for x in sizes if x] or [s_size])
     text_len = sum(len(t.text or "") for t in p.iter(f"{W}t"))
     cpl = max(10.0, width / (size * 0.5))  # символов в строке: средняя ширина буквы ≈ половина кегля
     lines = max(1, math.ceil(text_len / cpl))
@@ -226,8 +265,7 @@ def _docx_estimate(data: bytes) -> int | None:
     def paragraph(p):
         ppr = p.find(f"{W}pPr")
         own = ppr.find(f"{W}pageBreakBefore") if ppr is not None else None
-        pstyle = ppr.find(f"{W}pStyle") if ppr is not None else None
-        style_brk = fmt.breaks.get(pstyle.get(W + "val") if pstyle is not None else None, False)
+        style_brk = fmt.resolve(_style_id(p))[4]
         if _on(own) if own is not None else style_brk:
             pager.page_break()
         h = _para_height(p, width, fmt)

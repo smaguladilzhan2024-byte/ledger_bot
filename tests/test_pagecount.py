@@ -1,5 +1,6 @@
 """Подсчёт страниц присланного файла и заказ в один шаг."""
 import io
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 
@@ -170,9 +171,9 @@ def test_several_files_at_once_go_to_one_offer_and_one_order(db, pdf_downloads, 
     async def scenario():
         import asyncio
         h = Harness()
-        await asyncio.gather(*(h.send_file(n) for n in ("1.pdf", "2.pdf", "3.pdf", "4.pdf", "slides.pptx")))
+        await asyncio.gather(*(h.send_file(n) for n in ("1.pdf", "2.pdf", "3.pdf", "4.pdf", "slides.key")))
         offers = [c.text for c in h.session.calls if "Не смог посчитать" in (getattr(c, "text", "") or "")]
-        await h.say("2")                       # страницы непосчитанного pptx
+        await h.say("2")                       # страницы непосчитанного файла
         priced = h.last_text()
         await h.tap(f"fl:q:{single}")
         await h.tap(f"oc:{cid}")
@@ -181,8 +182,8 @@ def test_several_files_at_once_go_to_one_offer_and_one_order(db, pdf_downloads, 
     offers, priced = run(scenario())
     assert len(offers) == 1                    # одно сообщение на всю пачку
     names = [line.split(" — ")[0] for line in offers[0].splitlines() if line.startswith("• ")]
-    assert names == ["• 1.pdf", "• 2.pdf", "• 3.pdf", "• 4.pdf", "• slides.pptx"]   # в порядке отправки
-    assert "• slides.pptx — не посчитал" in offers[0]
+    assert names == ["• 1.pdf", "• 2.pdf", "• 3.pdf", "• 4.pdf", "• slides.key"]   # в порядке отправки
+    assert "• slides.key — не посчитал" in offers[0]
     assert "Все файлы (5 шт.) пойдут в один заказ" in offers[0]
     assert ": 20 стр." in priced               # 3+4+5+6 посчитано + 2 вручную
     with session_scope() as s:
@@ -251,3 +252,37 @@ def test_send_presentation_shows_slides_as_pages(db, pdf_downloads):
         return h.last_text()
     text = run(scenario())
     assert "«slides.pptx»: 3 стр." in text and "Односторонняя печать: 105 ₸" in text
+
+
+# ---------- стили абзацев: «Обычный», наследование и «авто»-интервал ----------
+STYLES = (f'<w:styles {W_NS}><w:docDefaults><w:rPrDefault><w:rPr><w:sz w:val="22"/></w:rPr></w:rPrDefault>'
+          '<w:pPrDefault><w:pPr><w:spacing w:after="160" w:line="259" w:lineRule="auto"/></w:pPr></w:pPrDefault>'
+          '</w:docDefaults>'
+          '<w:style w:type="paragraph" w:default="1" w:styleId="a"><w:pPr><w:spacing w:line="278" w:lineRule="auto"/>'
+          '</w:pPr><w:rPr><w:sz w:val="24"/></w:rPr></w:style>'
+          '<w:style w:type="paragraph" w:styleId="web"><w:basedOn w:val="a"/><w:pPr><w:spacing w:before="100" '
+          'w:beforeAutospacing="1" w:after="100" w:afterAutospacing="1" w:line="240" w:lineRule="auto"/></w:pPr></w:style>'
+          '<w:style w:type="paragraph" w:styleId="h1"><w:basedOn w:val="a"/><w:pPr><w:pageBreakBefore/></w:pPr>'
+          '<w:rPr><w:sz w:val="32"/></w:rPr></w:style></w:styles>')
+
+
+def test_paragraph_without_style_gets_normal_style_not_doc_defaults():
+    fmt = pagecount._Fmt(STYLES)
+    size, line, before, after, brk = fmt.resolve(None)
+    assert size == 12 and round(line, 3) == round(278 / 240, 3) and after == 8 and not brk
+
+
+def test_style_inherits_from_parent_and_auto_spacing_is_14pt_between_paragraphs():
+    fmt = pagecount._Fmt(STYLES)
+    size, line, before, after, _ = fmt.resolve("web")
+    assert size == 12 and line == 1 and before + after == 14        # «авто» 14 пт, а не 5 + 5
+    size, _, _, _, brk = fmt.resolve("h1")
+    assert size == 16 and brk                                         # свой кегль, новая страница
+    assert fmt.resolve("нет такого") == fmt.resolve(None)            # неизвестный стиль → «Обычный»
+
+
+def test_auto_spacing_on_paragraph_overrides_numbers():
+    p = ET.fromstring(f'<w:p {W_NS}><w:pPr><w:spacing w:before="100" w:beforeAutospacing="1" w:after="100" '
+                      'w:afterAutospacing="1" w:line="240" w:lineRule="auto"/></w:pPr><w:r><w:t>x</w:t></w:r></w:p>')
+    h = pagecount._para_height(p, 467.75, pagecount._Fmt(STYLES))
+    assert round(h, 1) == round(12 * 1.17 + 14, 1)                    # одна строка 12 пт + 14 пт отступа
