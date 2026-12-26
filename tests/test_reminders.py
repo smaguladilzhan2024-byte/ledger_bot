@@ -117,10 +117,10 @@ def test_old_database_gets_reminder_column(tmp_path):
 
 
 # ---------- сообщение клиенту с копированием и постоянные кнопки ----------
-def test_main_menu_is_persistent_for_desktop():
+def test_main_menu_can_be_collapsed():
     from ledger_bot.bot.keyboards import main_menu
     m = main_menu()
-    assert m.is_persistent is True and m.resize_keyboard is True and m.keyboard
+    assert not m.is_persistent and m.one_time_keyboard and m.resize_keyboard and len(m.keyboard) <= 4
 
 
 def test_client_card_has_message_button_only_with_debt_and_text_is_copyable(db):
@@ -146,7 +146,7 @@ def test_client_card_has_message_button_only_with_debt_and_text_is_copyable(db):
     assert no_btn == [] and "нет долга" in none_text
     assert all(m.text.count("<pre>") == 1 for m in msgs)       # русский и казахский — отдельными блоками
     assert msgs[0].text.startswith("По-русски:") and msgs[1].text.startswith("Қазақша:")
-    copy = [b.copy_text.text for m in msgs if m.reply_markup for row in m.reply_markup.inline_keyboard for b in row]
+    copy = [b.copy_text.text for m in msgs if m.reply_markup for row in m.reply_markup.inline_keyboard for b in row if b.copy_text]
     assert copy and copy[0].startswith("Азамат, привет!")      # короткий текст — ещё и кнопкой «Скопировать»
     assert "Азамат, привет! Напомню про оплату:" in text and "Всего 525 ₸. Скинь, когда сможешь." in text   # 350 + 175
     assert "Азамат, сәлем!" in text and "бір бет 10*35 тг = 350 тг" in text and "Жалпы қалғаны: 525 тг" in text

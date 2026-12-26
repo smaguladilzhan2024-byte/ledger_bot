@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 
 from ..db.models import Client, Order
 from ..money import fmt_money
-from . import attachments, balance
+from . import attachments, balance, clients
 
 MAX_CLIENTS = 12
 MAX_ORDERS_PER_CLIENT = 5
@@ -31,7 +31,7 @@ def _entry(s: Session, cid: int, today: date, cutoff: date | None = None, force:
     if not orders:
         return None
     orders.sort(key=lambda x: (x["day"], x["id"]))
-    return dict(client_id=cid, name=s.get(Client, cid).name,
+    return dict(client_id=cid, name=s.get(Client, cid).name, phone=s.get(Client, cid).phone,
                 debt=sum(x["debt"] for x in orders), orders=orders)
 
 
@@ -117,6 +117,33 @@ def client_text_kz(e: dict, limit: int | None = None) -> str:
         lines.append(f"…және тағы {hidden} тапсырыс")
     lines.append(("Қалғаны: " if len(e["orders"]) == 1 else "Жалпы қалғаны: ") + _tg(e["debt"]))
     lines.append("Уақытың болғанда салып жібер.")
+    return "\n".join(lines)
+
+
+def all_entries(s: Session, today: date) -> list[dict]:
+    """Все должники, самые давние долги сверху."""
+    entries = [_entry(s, c.id, today) for c, _, _ in clients.debtors_with_since(s)]
+    return [e for e in entries if e]
+
+
+def personal_text(e: dict, lang: str, limit: int | None = None) -> str:
+    return client_text_kz(e, limit) if lang == "kz" else client_text(e, limit)
+
+
+def group_text(entries: list[dict], lang: str) -> str:
+    """Одно сообщение на всех должников: имя, сумма, за какие файлы."""
+    kz = lang == "kz"
+    lines = ["Бәріңе сәлем! Төлем туралы еске салып қояйын:" if kz else "Всем привет! Напоминаю про оплату:"]
+    for e in entries:
+        what = []
+        for o in e["orders"][:MAX_ORDERS_PER_CLIENT]:
+            names = ", ".join(o["files"])
+            what.append(f"{names} ({o['day']:%d.%m})" if names else f"{o['day']:%d.%m}")
+        hidden = len(e["orders"]) - len(what)
+        if hidden > 0:
+            what.append(f"тағы {hidden}" if kz else f"и ещё {hidden}")
+        lines.append(f"• {e['name']} — {_tg(e['debt']) if kz else fmt_money(e['debt'])}: {'; '.join(what)}")
+    lines.append("Уақыттарың болғанда салып жіберіңдер." if kz else "Скиньте, когда сможете.")
     return "\n".join(lines)
 
 

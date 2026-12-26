@@ -1,13 +1,13 @@
 from aiogram import F, Router
 from aiogram.filters import Command, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import BotCommand, CallbackQuery, Message
+from aiogram.types import BotCommand, CallbackQuery, Message, ReplyKeyboardRemove
 
 from ...db.session import session_scope
 from ...money import fmt_money
 from ...services import clients as client_svc
 from ..common import show
-from ..keyboards import MENU_ITEMS, ikb, main_menu
+from ..keyboards import HIDE_KEYBOARD, MENU_ITEMS, ikb, main_menu
 from ..remind import build_message
 from . import catalog, clients, finance, orders, payments, settings
 
@@ -44,6 +44,7 @@ COMMANDS = [
     ("backup", "💾 Резервная копия базы", None),
     ("restore", "♻️ Восстановить из копии", None),
     ("settings", "⚙️ Настройки", "Настройки"),
+    ("hide", "⌨️ Скрыть кнопки снизу", None),
     ("cancel", "✖️ Отмена", None),
 ]
 BOT_COMMANDS = [BotCommand(command=c, description=d) for c, d, _ in COMMANDS]
@@ -62,9 +63,22 @@ async def cmd_remind(message: Message, state: FSMContext):
     await message.answer(text, reply_markup=ikb(rows) if rows else None, parse_mode="HTML")
 
 
+@router.message(Command("hide"))
+@router.message(F.text == HIDE_KEYBOARD)
+async def hide_keyboard(message: Message, state: FSMContext):
+    """Убирает клавиатуру совсем. Незаконченный ввод не сбрасывается."""
+    await message.answer("Кнопки убраны. Все разделы есть в синей кнопке «Меню» слева от поля ввода.\n"
+                         "Вернуть кнопки: /menu", reply_markup=ReplyKeyboardRemove())
+
+
+@router.message(Command("cancel"))
+async def cmd_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Отменено.")  # клавиатуру не трогаем: её могли скрыть
+
+
 @router.message(CommandStart())
 @router.message(Command("menu"))
-@router.message(Command("cancel"))
 async def cmd_start(message: Message, state: FSMContext, role: str = "owner"):
     await state.clear()
     with session_scope() as s:

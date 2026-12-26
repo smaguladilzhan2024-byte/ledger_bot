@@ -50,6 +50,13 @@ def _migrate_orders(engine) -> None:
             con.execute(text("ALTER TABLE orders ADD COLUMN last_reminded_on DATE"))
 
 
+def _migrate_clients(engine) -> None:
+    cols = {c["name"] for c in inspect(engine).get_columns("clients")}
+    if "merged_into_id" not in cols:
+        with engine.begin() as con:
+            con.execute(text("ALTER TABLE clients ADD COLUMN merged_into_id INTEGER"))
+
+
 def init_db(path: str):
     global _engine, _factory
     if _engine is not None:
@@ -66,6 +73,7 @@ def init_db(path: str):
     Base.metadata.create_all(_engine)  # новые таблицы (например, attachments) создаются сами
     _migrate(_engine)
     _migrate_orders(_engine)
+    _migrate_clients(_engine)
     _factory = sessionmaker(_engine, expire_on_commit=False)
 
 

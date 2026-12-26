@@ -22,7 +22,7 @@ RETRY_MAX = 1800
 
 def _caption() -> str:
     with session_scope() as s:
-        c = s.scalar(select(func.count(Client.id)))
+        c = s.scalar(select(func.count(Client.id)).where(Client.merged_into_id.is_(None)))
         o = s.scalar(select(func.count(Order.id)))
         p = s.scalar(select(func.count(Payment.id)))
     return (f"Копия базы {now():%d.%m.%Y %H:%M}\nКлиентов: {c}, заказов: {o}, платежей: {p}\n"

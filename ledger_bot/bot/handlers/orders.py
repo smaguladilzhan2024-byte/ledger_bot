@@ -7,6 +7,7 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 from ...db.session import session_scope
+from ...errors import ServiceError
 from ...money import fmt_money, parse_qty
 from ...services import attachments, catalog, clients as client_svc, orders as order_svc
 from ...services.calc import CALC_TYPES
@@ -73,9 +74,9 @@ async def start_order(message: Message, state: FSMContext):
         recent = [(c.id, c.name) for c in client_svc.recent_clients(s, 6)]
     rows = [[("Без клиента (личная запись)", "oc:none")]]
     rows += [[(name, f"oc:{cid}")] for cid, name in recent]
-    rows += [[("Новый клиент", "oc:new")], CANCEL]
+    rows += [[("📋 Все клиенты", "oc:all:0"), ("Новый клиент", "oc:new")], CANCEL]
     await state.set_state(OrderFlow.client_search)  # можно просто написать имя
-    await message.answer("Для кого заказ? Выберите кнопкой или просто напишите имя клиента.",
+    await message.answer("Для кого заказ? Ниже последние клиенты. Если нужного нет, напишите имя или откройте «Все клиенты».",
                          reply_markup=ikb(rows))
 
 
@@ -104,33 +105,59 @@ async def choose_client(cb: CallbackQuery, state: FSMContext):
             await cb.answer("Напишите имя клиента ещё раз.", show_alert=True)
             return
         with session_scope() as s:
+            cid = client_svc.get_or_create(s, typed).id
+        await _set_client(cb, state, cid)
+    elif val == "force":  # тёзка: владелец подтвердил, что это другой человек
+        typed = (data.get("typed") or "").strip()
+        if not typed:
+            await cb.answer("Напишите имя клиента ещё раз.", show_alert=True)
+            return
+        with session_scope() as s:
             cid = client_svc.create_client(s, typed).id
-        await state.update_data(client_id=cid)
-        await state.set_state(None)
-        await _after_client(cb, state)
+        await _set_client(cb, state, cid)
+    elif val.startswith("all:"):
+        with session_scope() as s:
+            text, rows = clientpick.page(s, int(val[4:]), pick_prefix="oc:", nav="oc:all:")
+        await show(cb, text + "\nИли напишите имя.", ikb(rows + [CANCEL]))
+    elif val == "none":
+        await _set_client(cb, state, None)
     else:
-        await state.update_data(client_id=None if val == "none" else int(val))
-        await state.set_state(None)
-        await _after_client(cb, state)
+        with session_scope() as s:
+            if val.startswith("un:"):
+                c = client_svc.set_archived(s, int(val[3:]), False)
+            else:
+                c = client_svc.get_client(s, int(val))
+            if c.is_archived:
+                raise ServiceError("Клиент в архиве. Напишите его имя, и я предложу вернуть его.")
+            cid = c.id
+        await _set_client(cb, state, cid)
+
+
+async def _set_client(event, state: FSMContext, cid: int | None):
+    await state.update_data(client_id=cid, typed=None)  # typed сброшен: повторное нажатие не создаст дубль
+    await state.set_state(None)
+    await _after_client(event, state)
 
 
 @router.message(OrderFlow.client_search, F.text)
 async def search_client(message: Message, state: FSMContext):
     await state.update_data(typed=message.text.strip())
     with session_scope() as s:
-        text, rows = clientpick.build(s, message.text, pick_prefix="oc:", create_cb="oc:mk",
-                                      label=lambda c: f"{c.name} {c.phone or ''}".strip())
+        text, rows = clientpick.build(s, message.text, pick_prefix="oc:", create_cb="oc:mk")
     await message.answer(text, reply_markup=ikb(rows + [CANCEL]))
 
 
 @router.message(OrderFlow.new_client, F.text)
 async def new_client(message: Message, state: FSMContext):
     with session_scope() as s:
-        c = client_svc.create_client(s, message.text)
-        cid = c.id
-    await state.update_data(client_id=cid)
-    await state.set_state(None)
-    await _after_client(message, state)
+        same = clientpick.same_name(s, message.text, pick_prefix="oc:", force_cb="oc:force")
+        cid = None if same else client_svc.create_client(s, message.text).id
+    if same:
+        await state.update_data(typed=message.text.strip())
+        await state.set_state(OrderFlow.client_search)
+        await message.answer(same[0], reply_markup=ikb(same[1] + [CANCEL]))
+        return
+    await _set_client(message, state, cid)
 
 
 @router.callback_query(F.data.startswith("oi:c:"))

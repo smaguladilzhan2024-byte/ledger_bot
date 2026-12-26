@@ -1,9 +1,10 @@
 import uuid
 
 from aiogram import F, Router
+from aiogram.filters import StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
-from aiogram.types import CallbackQuery, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, Message
+from aiogram.types import CallbackQuery, Message
 from sqlalchemy import select
 
 from ...db.models import Order
@@ -12,7 +13,7 @@ from ...errors import ServiceError
 from ...money import fmt_money, parse_money
 from ...timeutil import today
 from ...services import balance, clients as client_svc, orders as order_svc, payments as pay_svc, reminders
-from .. import clientpick
+from .. import clientpick, sendlinks
 from ..common import show
 from ..format import client_text, fmt_dt, order_text
 from ..keyboards import CANCEL, ikb
@@ -34,37 +35,185 @@ class ClientFlow(StatesGroup):
     edit = State()
     writeoff = State()
     refund = State()
+    merge = State()
 
 
 async def start_clients(message: Message, state: FSMContext):
     await state.clear()
     await state.set_state(ClientFlow.search)  # можно просто написать имя
+    with session_scope() as s:
+        dup, archived = len(client_svc.duplicates(s)), len(client_svc.listing(s, archived=True))
+    rows = [[("📋 Все клиенты", "cl:list:0")], [("Новый клиент", "cl:new")]]
+    if archived:
+        rows.append([(f"Архив: {archived}", "cl:arch:0")])
+    if dup:
+        rows.append([(f"⚠️ Одинаковые имена: {dup}", "cl:dup")])
     await message.answer("Клиенты. Напишите имя или телефон, чтобы найти, или выберите кнопку.",
-                         reply_markup=ikb([[("Список", "cl:list")], [("Новый клиент", "cl:new")]]))
+                         reply_markup=ikb(rows))
 
 
-async def start_debtors(message: Message, state: FSMContext):
+DEBTORS_PAGE = 15
+
+
+def _debtors_view(n: int):
     with session_scope() as s:
         rows = [(c.id, c.name, d, since) for c, d, since in client_svc.debtors_with_since(s)]
     if not rows:
-        await message.answer("Должников нет.")
-        return
+        return "Должников нет.", None
     total = sum(r[2] for r in rows)
-    kb = [[(f"{n} — {fmt_money(d)} (с {since:%d.%m}, {(today() - since).days} дн.)", f"cl:c:{i}")]
-          for i, n, d, since in rows]
-    await message.answer(f"Должники: {len(rows)}, общий долг {fmt_money(total)}\n"
-                         "Сверху те, кто должен дольше всех. Это ещё не полученные деньги.",
-                         reply_markup=ikb(kb))
+    pages = (len(rows) + DEBTORS_PAGE - 1) // DEBTORS_PAGE
+    n = max(0, min(n, pages - 1))
+    kb = [[(f"{name} — {fmt_money(d)} (с {since:%d.%m}, {(today() - since).days} дн.)", f"cl:c:{i}")]
+          for i, name, d, since in rows[n * DEBTORS_PAGE:(n + 1) * DEBTORS_PAGE]]
+    kb = [[("📨 Написать всем должникам", "cl:ask")]] + kb + clientpick.pager(n, pages, "cl:debt:")
+    return (f"Должники: {len(rows)}, общий долг {fmt_money(total)}\n"
+            "Сверху те, кто должен дольше всех. Это ещё не полученные деньги."
+            + (f"\nСтраница {n + 1} из {pages}." if pages > 1 else "")), ikb(kb)
 
 
-@router.callback_query(F.data == "cl:list")
+async def start_debtors(message: Message, state: FSMContext):
+    text, kb = _debtors_view(0)
+    await message.answer(text, reply_markup=kb)
+
+
+@router.callback_query(F.data.regexp(r"^cl:debt:\d+$"))
+async def debtors_page(cb: CallbackQuery, state: FSMContext):
+    await show(cb, *_debtors_view(int(cb.data.split(":")[2])))
+
+
+# ---------- сообщения всем должникам ----------
+SEND_PAGE = 8  # сообщений за одно нажатие, чтобы не упереться в лимит Telegram
+
+
+@router.callback_query(F.data == "cl:ask")
+async def ask_send_all(cb: CallbackQuery, state: FSMContext):
+    await cb.answer()
+    await cb.message.answer(
+        "Как написать должникам?\n\n"
+        "Каждому — отдельное сообщение на человека: сумма, дата и файл. Под ним кнопки Telegram и WhatsApp, "
+        "текст уже набран, вам остаётся выбрать чат и отправить.\n\n"
+        "Одним сообщением — общий список для группы. Его увидят все участники, вместе с суммами.",
+        reply_markup=ikb([[("Каждому, по-русски", "cl:all:ru:0"), ("Каждому, қазақша", "cl:all:kz:0")],
+                          [("Одним, по-русски", "cl:grp:ru"), ("Одним, қазақша", "cl:grp:kz")]]))
+
+
+def _personal(e: dict, lang: str):
+    """(текст для показа, кнопки, запасные кнопки) для одного должника."""
+    full = reminders.personal_text(e, lang)
+    shorter = [reminders.personal_text(e, lang, n) for n in range(len(e["orders"]) - 1, 0, -1)]
+    kb, spare = sendlinks.keyboard([full, *shorter], e["phone"], copy_text=full)
+    return full, kb, spare
+
+
+@router.callback_query(F.data.regexp(r"^cl:all:(ru|kz):\d+$"))
+async def send_all(cb: CallbackQuery, state: FSMContext):
+    _, _, lang, start = cb.data.split(":")
+    start = int(start)
+    with session_scope() as s:
+        entries = reminders.all_entries(s, today())
+    await cb.answer()
+    if not entries[start:]:
+        await cb.message.answer("Должников нет." if not entries else "Это были все должники.")
+        return
+    for i, e in enumerate(entries[start:start + SEND_PAGE], start + 1):
+        text, kb, spare = _personal(e, lang)
+        parts = reminders.split_for_telegram(text, reminders.TELEGRAM_SAFE_LEN)
+        for k, part in enumerate(parts):
+            last = k == len(parts) - 1
+            head = f"{i} из {len(entries)}. {reminders.esc(e['name'])} — {fmt_money(e['debt'])}\n" if k == 0 else ""
+            await sendlinks.answer(cb.message, f"{head}<code>{reminders.esc(part)}</code>",
+                                   kb if last else None, spare if last else None)
+    left = len(entries) - start - SEND_PAGE
+    if left > 0:
+        await cb.message.answer(f"Осталось должников: {left}.", reply_markup=ikb(
+            [[("Показать следующих", f"cl:all:{lang}:{start + SEND_PAGE}")]]))
+
+
+@router.callback_query(F.data.regexp(r"^cl:grp:(ru|kz)$"))
+async def send_group(cb: CallbackQuery, state: FSMContext):
+    with session_scope() as s:
+        entries = reminders.all_entries(s, today())
+    await cb.answer()
+    if not entries:
+        await cb.message.answer("Должников нет.")
+        return
+    parts = reminders.split_for_telegram(reminders.group_text(entries, cb.data.split(":")[2]),
+                                         reminders.TELEGRAM_SAFE_LEN)
+    for part in parts:
+        kb, spare = sendlinks.keyboard([part], copy_text=part)
+        note = "" if kb and kb != spare else "Текст длинный: нажмите на него, чтобы скопировать.\n"
+        await sendlinks.answer(cb.message, f"{note}<code>{reminders.esc(part)}</code>", kb, spare)
+
+
+# ---------- список, архив ----------
+@router.callback_query(F.data.regexp(r"^cl:(list|arch)(:\d+)?$"))
 async def list_clients(cb: CallbackQuery, state: FSMContext):
+    _, kind, *n = cb.data.split(":")
+    with session_scope() as s:
+        text, rows = clientpick.page(s, int(n[0]) if n else 0, pick_prefix="cl:c:", nav=f"cl:{kind}:",
+                                     archived=kind == "arch")
+    await show(cb, text, ikb(rows) if rows else None)
+
+
+# ---------- объединение дублей ----------
+@router.callback_query(F.data == "cl:dup")
+async def list_duplicates(cb: CallbackQuery, state: FSMContext):
     with session_scope() as s:
         rows = []
-        for c in client_svc.recent_clients(s, 30):
-            d = balance.client_debt(s, c.id)
-            rows.append([(c.name + (f" — долг {fmt_money(d)}" if d else ""), f"cl:c:{c.id}")])
-    await show(cb, "Клиенты (последние по заказам):" if rows else "Клиентов пока нет.", ikb(rows) if rows else None)
+        for group in client_svc.duplicates(s):
+            keep = max(group, key=lambda c: (not c.is_archived, client_svc.orders_count(s, c.id), -c.id))
+            rows += [[(f"{c.name}: №{c.id} → №{keep.id}", f"cl:mt:{keep.id}:{c.id}")] for c in group if c is not keep]
+    await show(cb, "Карточки с одинаковыми именами. Нажмите, чтобы сравнить и объединить. "
+                   "Если это разные люди, ничего не делайте." if rows else "Одинаковых имён нет.",
+               ikb(rows[:50]) if rows else None)
+
+
+@router.callback_query(F.data.regexp(r"^cl:mg:\d+$"))
+async def merge_pick(cb: CallbackQuery, state: FSMContext):
+    with session_scope() as s:
+        c = client_svc.get_client(s, int(cb.data.split(":")[2]))
+        text, rows = clientpick.build(s, c.name, pick_prefix=f"cl:mt:{c.id}:", create_cb=None,
+                                      archived_ok=True, exclude=c.id)
+        name, cid = c.name, c.id
+    await state.clear()
+    await state.set_state(ClientFlow.merge)
+    await state.update_data(cid=cid)
+    await show(cb, f"С какой карточкой объединить «{name}»? "
+               + ("Выберите или напишите другое имя." if rows else "Напишите имя второй карточки."),
+               ikb(rows + [[("Назад", f"cl:c:{cid}")]]))
+
+
+@router.message(ClientFlow.merge, F.text)
+async def merge_find(message: Message, state: FSMContext):
+    cid = (await state.get_data())["cid"]
+    with session_scope() as s:
+        text, rows = clientpick.build(s, message.text, pick_prefix=f"cl:mt:{cid}:", create_cb=None,
+                                      archived_ok=True, exclude=cid)
+    await message.answer(text, reply_markup=ikb(rows + [[("Назад", f"cl:c:{cid}")]]))
+
+
+@router.callback_query(F.data.regexp(r"^cl:mt:\d+:\d+$"))
+async def merge_confirm(cb: CallbackQuery, state: FSMContext):
+    keep, other = map(int, cb.data.split(":")[2:])
+    with session_scope() as s:
+        a, b = client_svc.get_client(s, keep), client_svc.get_client(s, other)
+        if a.id == b.id:
+            raise ServiceError("Эти карточки уже объединены.")
+        text = (f"Останется: {clientpick.describe(s, a)}\nИсчезнет из списка: {clientpick.describe(s, b)}\n\n"
+                "Все заказы, оплаты и долги второй карточки перейдут в первую. Отменить это кнопкой нельзя.")
+        keep, other = a.id, b.id
+    await show(cb, text, ikb([[("Объединить", f"cl:my:{keep}:{other}")],
+                              [("Оставить другую карточку", f"cl:mt:{other}:{keep}")],
+                              [("Не объединять", f"cl:c:{keep}")]]))
+
+
+@router.callback_query(F.data.regexp(r"^cl:my:\d+:\d+$"))
+async def merge_do(cb: CallbackQuery, state: FSMContext):
+    keep, other = map(int, cb.data.split(":")[2:])
+    with session_scope() as s:
+        cid = client_svc.merge_clients(s, other, keep).id
+    await state.clear()
+    await show_client(cb, cid, "Карточки объединены.\n\n")
 
 
 @router.callback_query(F.data == "cl:find")
@@ -78,12 +227,20 @@ async def find(message: Message, state: FSMContext):
     await state.update_data(typed=message.text.strip())
     with session_scope() as s:
         text, rows = clientpick.build(
-            s, message.text, pick_prefix="cl:c:", create_cb="cl:mk", archived_ok=True,
-            label=lambda c: f"{c.name} {c.phone or ''}".strip() + (" (архив)" if c.is_archived else ""))
+            s, message.text, pick_prefix="cl:c:", create_cb="cl:mk", archived_ok=True)
     await message.answer(text, reply_markup=ikb(rows))
 
 
-@router.callback_query(F.data == "cl:mk", ClientFlow.search)
+@router.message(StateFilter(None), F.text, ~F.text.startswith("/"))
+async def find_anytime(message: Message, state: FSMContext):
+    """Имя можно написать в любой момент, если не идёт оформление заказа или другой ввод."""
+    if await state.get_data():
+        return
+    await state.set_state(ClientFlow.search)
+    await find(message, state)
+
+
+@router.callback_query(F.data.in_({"cl:mk", "cl:force"}), ClientFlow.search)
 async def create_from_search(cb: CallbackQuery, state: FSMContext):
     typed = ((await state.get_data()).get("typed") or "").strip()
     if not typed:
@@ -105,6 +262,13 @@ async def new_prompt(cb: CallbackQuery, state: FSMContext):
 async def new_name(message: Message, state: FSMContext):
     if not message.text.strip() or len(message.text.strip()) > 80:
         await message.answer("Имя: от 1 до 80 символов.")
+        return
+    with session_scope() as s:
+        same = clientpick.same_name(s, message.text, pick_prefix="cl:c:", force_cb="cl:force", archived_ok=True)
+    if same:
+        await state.update_data(typed=message.text.strip())
+        await state.set_state(ClientFlow.search)
+        await message.answer(same[0], reply_markup=ikb(same[1] + [CANCEL]))
         return
     await state.update_data(name=message.text.strip())
     await state.set_state(ClientFlow.new_phone)
@@ -139,14 +303,16 @@ def _card_kb(cid, debt, credit, archived):
     if credit > 0:
         rows.append([("Вернуть переплату", f"cl:rf:{cid}")])
     rows.append([("Имя", f"cl:e:name:{cid}"), ("Телефон", f"cl:e:phone:{cid}"), ("Заметка", f"cl:e:note:{cid}")])
+    rows.append([("Объединить с дублем", f"cl:mg:{cid}")])
     rows.append([("Вернуть из архива", f"cl:un:{cid}")] if archived else [("В архив", f"cl:ar:{cid}")])
     return ikb(rows)
 
 
-async def show_client(event, cid):
+async def show_client(event, cid, head=""):
     with session_scope() as s:
-        text = client_text(s, cid)
         c = client_svc.get_client(s, cid)
+        cid = c.id  # кнопка старого дубля открывает объединённую карточку
+        text = head + client_text(s, cid)
         debt, credit, arch = balance.client_debt(s, cid), balance.client_credit(s, cid), c.is_archived
     await show(event, text, _card_kb(cid, debt, credit, arch))
 
@@ -167,7 +333,7 @@ async def client_message(cb: CallbackQuery, state: FSMContext):
     """
     cid = int(cb.data.split(":")[2])
     with session_scope() as s:
-        entry = reminders.client_entry(s, cid, today())
+        entry = reminders.client_entry(s, client_svc.get_client(s, cid).id, today())
     await cb.answer()
     if not entry:
         await cb.message.answer("У этого клиента сейчас нет долга.")
@@ -175,25 +341,24 @@ async def client_message(cb: CallbackQuery, state: FSMContext):
     await cb.message.answer(
         f"Сообщение клиенту: все неоплаченные заказы ({len(entry['orders'])}), "
         f"долг {fmt_money(entry['debt'])}.\n"
-        "На компьютере: нажмите «Копировать» в углу блока (или выделите текст → Ctrl+C). "
-        "На телефоне: нажмите на текст. Потом вставьте клиенту.")
-    for title, text, btn in (("По-русски:", reminders.client_text(entry), "Скопировать по-русски"),
-                             ("Қазақша:", reminders.client_text_kz(entry), "Қазақша көшіру")):
+        "Кнопки «Telegram» и «WhatsApp» открывают чат с набранным текстом. "
+        "Или скопируйте: на телефоне нажмите на текст, на компьютере — «Копировать» в углу блока.")
+    for lang, title, btn in (("ru", "По-русски:", "Скопировать по-русски"), ("kz", "Қазақша:", "Қазақша көшіру")):
+        text = reminders.personal_text(entry, lang)
+        shorter = [reminders.personal_text(entry, lang, n) for n in range(len(entry["orders"]) - 1, 0, -1)]
+        links, spare = sendlinks.keyboard([text, *shorter], entry["phone"], btn, text)
         parts = reminders.split_for_telegram(text)
         for i, part in enumerate(parts):
             head = title if len(parts) == 1 else f"{title} (часть {i + 1} из {len(parts)})"
-            kb = None
-            if len(part) <= reminders.COPY_BUTTON_MAX:
-                kb = InlineKeyboardMarkup(inline_keyboard=[[
-                    InlineKeyboardButton(text=btn, copy_text=CopyTextButton(text=part))]])
-            await cb.message.answer(f"{head}\n<pre>{reminders.esc(part)}</pre>", parse_mode="HTML",
-                                    reply_markup=kb)
+            last = i == len(parts) - 1
+            await sendlinks.answer(cb.message, f"{head}\n<pre>{reminders.esc(part)}</pre>",
+                                   links if last else None, spare if last else None)
 
 
 @router.callback_query(F.data.startswith("cl:h:"))
 async def client_history(cb: CallbackQuery, state: FSMContext):
-    cid = int(cb.data.split(":")[2])
     with session_scope() as s:
+        cid = client_svc.get_client(s, int(cb.data.split(":")[2])).id
         ev = client_svc.history(s, cid)[:25]
     lines = [f"{fmt_dt(e['dt'])}  {e['text']}: {'+' if e['amount'] > 0 else ''}{fmt_money(e['amount'])}" for e in ev]
     await show(cb, "История (последние 25):\n\n" + ("\n".join(lines) or "Пока пусто."),
@@ -202,8 +367,8 @@ async def client_history(cb: CallbackQuery, state: FSMContext):
 
 @router.callback_query(F.data.startswith("cl:o:"))
 async def client_orders(cb: CallbackQuery, state: FSMContext):
-    cid = int(cb.data.split(":")[2])
     with session_scope() as s:
+        cid = client_svc.get_client(s, int(cb.data.split(":")[2])).id
         rows = []
         for o in s.scalars(select(Order).where(Order.client_id == cid).order_by(Order.id.desc()).limit(20)):
             if o.status == "cancelled":
@@ -276,8 +441,8 @@ async def writeoff_do(message: Message, state: FSMContext):
 
 @router.callback_query(F.data.startswith("cl:rf:"))
 async def refund_ask(cb: CallbackQuery, state: FSMContext):
-    cid = int(cb.data.split(":")[2])
     with session_scope() as s:
+        cid = client_svc.get_client(s, int(cb.data.split(":")[2])).id
         credit = balance.client_credit(s, cid)
     await state.set_state(ClientFlow.refund)
     await state.update_data(cid=cid, key=uuid.uuid4().hex)

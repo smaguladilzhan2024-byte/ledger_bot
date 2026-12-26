@@ -26,12 +26,14 @@ class PayFlow(StatesGroup):
 async def start_payment(message: Message, state: FSMContext):
     await state.clear()
     with session_scope() as s:
-        rows = [(c.id, c.name, d) for c, d in client_svc.debtors(s)[:15]]
+        everyone = client_svc.debtors(s)
+        rows = [(c.id, c.name, d) for c, d in everyone[:15]]
     kb = [[(f"{n} — {fmt_money(d)}", f"pc:{i}")] for i, n, d in rows]
-    kb.append([("Найти другого клиента", "pc:find")])
+    kb.append([("📋 Все клиенты", "pc:all:0"), ("🔍 Найти", "pc:find")])
     kb.append(CANCEL)
     await state.set_state(PayFlow.search)  # можно просто написать имя
-    await message.answer(("Кто платит? Выберите кнопкой или напишите имя клиента." if rows else
+    more = f" Показаны 15 самых больших долгов из {len(everyone)}." if len(everyone) > 15 else ""
+    await message.answer(("Кто платит? Выберите кнопкой или напишите имя клиента." + more if rows else
                           "Должников нет. Для предоплаты напишите имя клиента."), reply_markup=ikb(kb))
 
 
@@ -39,6 +41,21 @@ async def start_payment(message: Message, state: FSMContext):
 async def find_prompt(cb: CallbackQuery, state: FSMContext):
     await state.set_state(PayFlow.search)
     await show(cb, "Введите часть имени или телефона:", ikb([CANCEL]))
+
+
+@router.callback_query(F.data.regexp(r"^pc:all:\d+$"))
+async def all_clients(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(PayFlow.search)
+    with session_scope() as s:
+        text, rows = clientpick.page(s, int(cb.data[7:]), pick_prefix="pc:", nav="pc:all:")
+    await show(cb, text + "\nИли напишите имя.", ikb(rows + [CANCEL]))
+
+
+@router.callback_query(F.data.regexp(r"^pc:un:\d+$"))
+async def unarchive_and_pay(cb: CallbackQuery, state: FSMContext):
+    with session_scope() as s:
+        cid = client_svc.set_archived(s, int(cb.data[6:]), False).id
+    await _begin(cb, state, cid)
 
 
 @router.message(PayFlow.search, F.text)
@@ -56,11 +73,13 @@ async def create_and_pay(cb: CallbackQuery, state: FSMContext):
         await cb.answer("Напишите имя клиента ещё раз.", show_alert=True)
         return
     with session_scope() as s:
-        cid = client_svc.create_client(s, typed).id
+        cid = client_svc.get_or_create(s, typed).id
     await _begin(cb, state, cid)
 
 
 async def _begin(event, state, cid, preselect=None):
+    with session_scope() as s:
+        cid = client_svc.get_client(s, cid).id  # кнопка старого дубля → объединённая карточка
     await state.clear()
     await state.update_data(cid=cid, selected=[preselect] if preselect else [], key=uuid.uuid4().hex)
     await _show_orders(event, state)
@@ -166,6 +185,7 @@ async def pay_ok(cb: CallbackQuery, state: FSMContext):
         await cb.answer("Эта оплата уже проведена или отменена.", show_alert=True)
         return
     with session_scope() as s:
+        data["cid"] = client_svc.get_client(s, data["cid"]).id  # карточку могли объединить во время ввода
         res = pay_svc.accept_payment(s, client_id=data["cid"], amount_minor=data["amount"],
                                      key=data["key"], order_ids=data["selected"] or None)
         lines = [f"Заказ №{oid}: {fmt_money(a)}" for oid, a in res.allocations]

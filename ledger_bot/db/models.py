@@ -57,6 +57,8 @@ class Client(Base):
     phone: Mapped[Optional[str]] = mapped_column(String(32))
     note: Mapped[Optional[str]] = mapped_column(Text)
     is_archived: Mapped[bool] = mapped_column(default=False)
+    # дубль, объединённый с другой карточкой: старые кнопки в чате ведут на неё, в списках его нет
+    merged_into_id: Mapped[Optional[int]]
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now)
 
 

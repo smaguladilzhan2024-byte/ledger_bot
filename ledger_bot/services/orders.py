@@ -3,10 +3,10 @@ from dataclasses import dataclass
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..db.models import Client, Order, OrderItem, Payment, PaymentAllocation
+from ..db.models import Order, OrderItem, Payment, PaymentAllocation
 from ..errors import ServiceError
 from ..timeutil import now
-from . import balance, catalog, payments
+from . import balance, catalog, clients, payments
 from .calc import line_total, validate_qty
 
 
@@ -82,9 +82,10 @@ def create_order(s: Session, *, items, client_id, key: str, note=None) -> tuple[
     if existing:
         return existing, False
     if client_id is not None:
-        c = s.get(Client, client_id)
-        if not c or c.is_archived:
-            raise ServiceError("Клиент не найден или в архиве.")
+        c = clients.get_client(s, client_id)
+        if c.is_archived:
+            raise ServiceError("Клиент в архиве. Верните его из архива или выберите другого.")
+        client_id = c.id
     lines = build_lines(s, items)
     order = Order(client_id=client_id, total_minor=sum(l.total_minor for l in lines),
                   note=note, idempotency_key=key)

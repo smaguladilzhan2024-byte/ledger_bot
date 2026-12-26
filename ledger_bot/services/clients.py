@@ -1,12 +1,12 @@
 from difflib import SequenceMatcher
 from datetime import date
 
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session
 
 from ..db.models import Adjustment, Client, Order, Payment
 from ..errors import ServiceError
-from . import balance
+from . import balance, payments
 
 
 def create_client(s: Session, name: str, phone=None, note=None) -> Client:
@@ -21,6 +21,8 @@ def create_client(s: Session, name: str, phone=None, note=None) -> Client:
 
 def get_client(s: Session, client_id: int) -> Client:
     c = s.get(Client, client_id)
+    while c and c.merged_into_id:  # кнопка старого дубля ведёт на объединённую карточку
+        c = s.get(Client, c.merged_into_id)
     if not c:
         raise ServiceError("Клиент не найден.")
     return c
@@ -48,14 +50,49 @@ def set_archived(s: Session, client_id: int, archived: bool) -> Client:
     return c
 
 
-def search(s: Session, query: str, limit: int = 15) -> list[Client]:
-    q = (query or "").strip().casefold()
-    res = [c for c in s.scalars(select(Client).order_by(Client.name))
-           if q in c.name.casefold() or q in (c.phone or "").casefold()]
-    return res[:limit]
+def norm(text: str | None) -> str:
+    """Имя для сравнения: без регистра и лишних пробелов, ё = е, казахские буквы = похожие русские."""
+    return " ".join((text or "").casefold().split()).translate(_SAME_LETTERS)
 
 
-def suggest(s: Session, query: str, limit: int = 8) -> tuple[list[Client], bool]:
+_SAME_LETTERS = str.maketrans("ёәғқңөұүһі", "еагкноуухи")
+
+
+def _digits(text: str | None) -> str:
+    return "".join(ch for ch in (text or "") if ch.isdigit())
+
+
+def _rank(c: Client, q: str, digits: str) -> int | None:
+    """Насколько клиент подходит к запросу: 0 — имя совпало целиком, дальше хуже; None — не подходит."""
+    name = norm(c.name)
+    if name == q:
+        return 0
+    if name.startswith(q):
+        return 1
+    if any(w.startswith(q) for w in name.split()):
+        return 2
+    if q in name:
+        return 3
+    phone = _digits(c.phone)
+    if digits and phone and (digits in phone or (len(digits) > 3 and digits[0] in "78" and digits[1:] in phone)):
+        return 4  # 8 701… и +7 701… — один и тот же номер
+    return None
+
+
+def _all(s: Session):
+    return s.scalars(select(Client).where(Client.merged_into_id.is_(None)))
+
+
+def search(s: Session, query: str, limit: int | None = 15) -> list[Client]:
+    """Часть имени или телефона. Сначала точные совпадения, поэтому лимит их не отрезает."""
+    q = norm(query)
+    digits = _digits(q) if not any(ch.isalpha() for ch in q) else ""
+    res = [(r, c.is_archived, norm(c.name), c.id, c) for c in _all(s) if (r := _rank(c, q, digits)) is not None]
+    res.sort(key=lambda x: x[:4])
+    return [x[4] for x in res[:limit]]
+
+
+def suggest(s: Session, query: str, limit: int | None = 8) -> tuple[list[Client], bool]:
     """Поиск «как человек»: часть имени/телефона, а если не нашлось — похожие имена (опечатки).
 
     Возвращает (клиенты, это_похожие_а_не_точные).
@@ -63,17 +100,66 @@ def suggest(s: Session, query: str, limit: int = 8) -> tuple[list[Client], bool]
     found = search(s, query, limit)
     if found:
         return found, False
-    q = (query or "").strip().casefold()
+    q = norm(query)
     if not q:
         return [], False
     scored = []
-    for c in s.scalars(select(Client)):
-        name = c.name.casefold()
+    for c in _all(s):
+        name = norm(c.name)
         best = max(SequenceMatcher(None, q, w).ratio() for w in [name, *name.split()])
         if best >= 0.6:
             scored.append((best, c))
     scored.sort(key=lambda x: -x[0])
-    return [c for _, c in scored[:limit]], True
+    return [c for _, c in scored[:limit or 8]], True
+
+
+def same_name(s: Session, name: str, archived: bool = True) -> list[Client]:
+    """Клиенты с таким же именем (для защиты от дублей). Действующие и старые карточки — первыми."""
+    q = norm(name)
+    res = [c for c in _all(s) if q and norm(c.name) == q and (archived or not c.is_archived)]
+    return sorted(res, key=lambda c: (c.is_archived, c.id))
+
+
+def get_or_create(s: Session, name: str) -> Client:
+    """Повторное нажатие «Создать клиента» не делает вторую карточку."""
+    same = same_name(s, name, archived=False)
+    return same[0] if same else create_client(s, name)
+
+
+def listing(s: Session, archived: bool = False) -> list[Client]:
+    """Все клиенты по алфавиту."""
+    return sorted((c for c in _all(s) if c.is_archived == archived), key=lambda c: (norm(c.name), c.id))
+
+
+def duplicates(s: Session) -> list[list[Client]]:
+    """Группы карточек с одинаковым именем."""
+    groups: dict[str, list[Client]] = {}
+    for c in _all(s):
+        groups.setdefault(norm(c.name), []).append(c)
+    return [sorted(g, key=lambda c: (c.is_archived, c.id)) for _, g in sorted(groups.items()) if len(g) > 1]
+
+
+def orders_count(s: Session, client_id: int) -> int:
+    return s.scalar(select(func.count(Order.id)).where(Order.client_id == client_id)) or 0
+
+
+def merge_clients(s: Session, src_id: int, dst_id: int) -> Client:
+    """Переносит заказы, платежи и списания src к dst. Карточка src остаётся в базе скрытой ссылкой на dst."""
+    src, dst = get_client(s, src_id), get_client(s, dst_id)
+    if src.id == dst.id:
+        raise ServiceError("Это уже один и тот же клиент.")
+    for model in (Order, Payment, Adjustment):
+        s.execute(update(model).where(model.client_id == src.id).values(client_id=dst.id))
+    notes = [dst.note, src.note]
+    if src.phone and dst.phone and _digits(src.phone) != _digits(dst.phone):
+        notes.append(f"Второй телефон: {src.phone}")
+    dst.phone = dst.phone or src.phone
+    dst.note = "\n".join(dict.fromkeys(n for n in notes if n)) or None
+    dst.is_archived = False
+    src.is_archived, src.merged_into_id = True, dst.id
+    s.flush()
+    payments.apply_credit(s, dst.id)  # переплата одной карточки закрывает долги другой
+    return dst
 
 
 def recent_clients(s: Session, limit: int = 8) -> list[Client]:

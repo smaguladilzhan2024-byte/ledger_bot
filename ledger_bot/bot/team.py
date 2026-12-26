@@ -14,9 +14,10 @@ HELPER_MENU = ["Создать заказ", "Клиенты", "Должники"
 OWNER_ONLY_MENU = set(MENU_ITEMS) - set(HELPER_MENU)
 OWNER_ONLY_COMMANDS = {"catalog", "finance", "stats", "export", "backup", "restore", "settings"}
 # Кнопки, которые помощник нажать не может: цены, финансы, копии базы, отмена заказа,
-# списание долга, возврат денег, архив клиентов, управление помощниками
+# списание долга, возврат денег, архив и объединение клиентов, управление помощниками
 OWNER_ONLY_CALLBACKS = ("cg:", "fi:", "fd:", "fc:", "fs:", "fo:", "fov:", "st:", "bk:", "tm:",
-                        "cl:rf:", "cl:ar:", "cl:un:", "cl:cx:", "cl:cxy:", "cl:wo:")
+                        "cl:rf:", "cl:ar:", "cl:un:", "cl:cx:", "cl:cxy:", "cl:wo:",
+                        "cl:mg:", "cl:mt:", "cl:my:", "cl:dup", "oc:un:", "pc:un:")
 DENIED = "Это может только владелец."
 
 

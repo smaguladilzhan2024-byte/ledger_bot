@@ -19,6 +19,7 @@ def build_message(days: int, force: bool = False):
         text, client_ids, order_ids = reminders.digest(entries, days, as_html=True)
         names = {e["client_id"]: e["name"] for e in entries}
     rows = [[(f"Открыть: {names[c]}", f"cl:c:{c}"), ("Текст долга", f"cl:m:{c}")] for c in client_ids[:8]]
+    rows.append([("📨 Написать всем должникам", "cl:ask")])
     return text, rows, order_ids
 
 

@@ -166,8 +166,26 @@ BATCH_WAIT = 1.5
 _batches: dict[int, dict] = {}
 
 
+@router.message(StateFilter(orders.OrderFlow), ANY_FILE)
+async def file_while_ordering(message: Message, state: FSMContext):
+    """Файл прислали посреди оформления: прикладываем к этому заказу, начатое не сбрасываем."""
+    data = await state.get_data()
+    if data.get("mode") != "order":
+        await message.answer("Сначала закончите расчёт или нажмите /cancel, потом пришлите файл.")
+        return
+    f = extract(message)
+    files = [x for x in data.get("files") or [] if x["unique_id"] != f["unique_id"]] + [f]
+    await state.update_data(files=files)
+    await message.answer(f"Файл «{_label(f)}» добавлен к этому заказу (файлов: {len(files)}). "
+                         "Его страницы в цену не вошли, при необходимости добавьте услугу. "
+                         "Продолжайте оформление.")
+
+
 @router.message(StateFilter(None, FileFlow.choose), ANY_FILE)
 async def stray_file(message: Message, state: FSMContext):
+    if await state.get_state() is None and (await state.get_data()).get("mode") == "order":
+        await file_while_ordering(message, state)
+        return
     f = extract(message)
     key = message.chat.id
     batch = _batches.setdefault(key, {"items": [], "gen": 0})
